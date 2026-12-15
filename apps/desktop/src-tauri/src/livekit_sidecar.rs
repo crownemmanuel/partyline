@@ -103,7 +103,14 @@ impl Sidecar {
     }
     /// LAN IP changed: rewrite config and restart.
     pub fn set_node_ip(&self, ip: String) {
-        let _ = self.node_ip.send(ip);
+        // Discovery tracks every interface; only a new media address needs a restart.
+        self.node_ip.send_if_modified(|current| {
+            if *current == ip {
+                return false;
+            }
+            *current = ip;
+            true
+        });
     }
     pub async fn stop(self) {
         let _ = self.stop.send(true);
@@ -214,4 +221,25 @@ fn spawn(cfg: &SidecarConfig, yaml: &Path) -> std::io::Result<Child> {
         cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
     }
     cmd.spawn()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn only_a_new_media_address_wakes_the_supervisor() {
+        let (node_ip, mut updates) = watch::channel("192.168.1.10".to_owned());
+        let (stop, _) = watch::channel(false);
+        let sidecar = Sidecar { status: Default::default(), node_ip, stop, task: tokio::spawn(async {}) };
+
+        // The host rechecks the selected IP when a secondary interface comes or goes.
+        sidecar.set_node_ip("192.168.1.10".into());
+        assert!(!updates.has_changed().unwrap());
+        sidecar.set_node_ip("192.168.1.11".into());
+        assert!(updates.has_changed().unwrap());
+        assert_eq!(*updates.borrow_and_update(), "192.168.1.11");
+        sidecar.set_node_ip("192.168.1.11".into());
+        assert!(!updates.has_changed().unwrap());
+    }
 }

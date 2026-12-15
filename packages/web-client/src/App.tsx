@@ -32,6 +32,8 @@ export function App() {
   if (onTauriHome) view = <Home />;
   else if (onInstall) view = <Install />;
   else if (phase === "boot") view = <Center>Connecting…</Center>;
+  else if (phase === "remote-invalid")
+    view = <Center>This remote control link is no longer valid. Ask the producer for the new link (PartyLine on the host → Remote).</Center>;
   else if (phase === "join" || phase === "kicked") view = <Join kicked={phase === "kicked"} />;
   else if (!me) view = <Center>Connecting…</Center>;
   else view = me.isAdmin ? <Admin /> : <Crew />;

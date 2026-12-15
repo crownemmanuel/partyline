@@ -93,7 +93,7 @@ Envelope for every message in both directions:
 ```
 
 - `id` is optional; the server replies with `ack` or `error` carrying `replyTo` when present.
-- Client sends `ping` every 15 s; server answers `pong`. No pong for 30 s → reconnect.
+- Client sends `ping` every 5 s. If the last `pong` is over 12 s old at a heartbeat check, reconnect. Older clients can still ping every 15 s.
 - On reconnect the server sends a full `welcome` again. Clients replace, not merge.
 
 ### 3.1 Client → Server (any device)
@@ -197,6 +197,33 @@ interface Message {
 }
 ```
 
+### 3.6 Remote control (producer console on a tablet)
+
+A browser can drive one admin device's talk/listen controls without any audio of its own, e.g.
+an iPad as the producer's panel while the headset is on the host computer.
+
+- **Link.** The admin device sends `admin.remote.link {rotate?: bool}`; the server answers that
+  device only with `remote.link {token, count}`. The token is random (256 bit), kept per admin
+  device in the server kv `remote_links`, and stable until rotated. Rotating disconnects every
+  remote of that device (close 4006). The web console shows it as `https://<lan>:8443/#remote=<token>`.
+- **Auth.** The remote's first message is `auth {remoteToken, appVersion}`. A bad or rotated token,
+  or a device that is no longer admin or was removed, gets `error invalid_token` and close 4001.
+  On success it gets `welcome` with `remote: true`, `me` = the controlled device, and an empty
+  `livekitToken`; the controlled device gets `remote.attached {count}`.
+- **What a remote receives:** everything its device receives (roster, messages, notices, server
+  and settings updates), except `welcome` and `token.refreshed`, which go to the device only.
+- **What a remote may send:** `ping`; `state.set` or `remote.control` (talkTargets, micLive,
+  talkMode, speakerMuted, listenGroupIds, mix), which the server relays to the device as
+  `remote.control` (error `offline` if the device has no session); `message.send`, `message.ack`,
+  `signal.send` and `admin.*` (except `admin.remote.link`), which run as the device. Anything else gets `bad_request`.
+- **Device side.** On `remote.control` the device applies the change as if its own user did it
+  (so its normal `state.set` updates the roster the remote sees). `mix` is the device's local
+  listening mix (`solo`, `localMute`, `localVolume`, `groupVolume`); the device pushes its mix to
+  its remotes with `remote.mix` whenever it changes or a remote attaches.
+- **Safety.** If a remote that last set `micLive: true` disconnects while the device's mic is
+  live, the server sends the device `remote.control {micLive: false}`. Remotes also send it on page hide.
+- Today only the web/desktop client acts on `remote.control`; native apps ignore it.
+
 ## 4. Validation rules (server)
 
 - `talkTargets` groups must be in `canTalkGroupIds`; device targets must be an admin, a
@@ -238,20 +265,22 @@ for d in roster where d.id != myId:
     if d.isAdmin and me.live.talkTargets is non-empty and settings.adminsHearEverything: allowed.add(d.id)   # default false
 localParticipant.setTrackSubscriptionPermissions(allParticipantsAllowed=false, allowed)
 
-# Receiver side: what I play
+# Receiver side: what I play (only tracks LiveKit delivered, i.e. the publisher allowed me)
 for p in remoteParticipants:
     d = roster[p.identity]
-    hear = d and not d.adminMuted and (
-            any("g:" + g in d.live.talkTargets for g in me.listenGroupIds)
-            or "d:" + myId in d.live.talkTargets)
-    audioTrack.enabled = hear and not me.live.speakerMuted and not localMute[d.id]
+    audioTrack.enabled = d and not d.adminMuted and not me.live.speakerMuted and not localMute[d.id]
     audioTrack.volume  = localVolume[d.id] (default 1.0)
+
+# For the UI only ("Talking: …"): whether d's route reaches me by my copy of the roster
+routedToMe(d) = any("g:" + g in d.live.talkTargets for g in me.listenGroupIds) or "d:" + myId in d.live.talkTargets
 ```
 
 Subscribe to every remote audio track (LiveKit `autoSubscribe: true`); the server only
-forwards permitted ones, and the receiver rule decides playback. `talkTargets` changes
-reach other clients via `device.upsert` within one round trip, so a producer switching from
-Camera to Backstage is heard correctly within ~50 ms on a LAN.
+forwards permitted ones, so delivery is the publisher's decision. The receiver does not
+re-check the speaker's `talkTargets`: its copy arrives over the control WS, a different path
+from the audio, and can be stale (a lost `state.set`, a socket that is reconnecting). Gating
+on it made delivered audio play at volume 0 (docs/RELIABILITY.md R1). `talkTargets` changes
+still reach other clients via `device.upsert` within one round trip for the roster display.
 
 ## 6. Client behaviors every platform must implement
 
@@ -308,7 +337,7 @@ above, so the mock server and all clients test against the same bytes.
    P-256 cert valid **820 days** with `keyUsage=digitalSignature`, `extendedKeyUsage=serverAuth`
    and `basicConstraints=CA:FALSE`, and replace it automatically 30 days before expiry (and once,
    on upgrade, if the stored cert lacks this profile). **Consequence for native apps:** the
-   fingerprint now changes on renewal (about every 26 months) as well as on SAN/IP changes, so
+   fingerprint changes on renewal (about every 26 months) and stays stable across IP changes, so
    clients must handle a changed fingerprint for a known `serverId` by showing the trust prompt
    again (new `fp` comes from mDNS TXT or the QR link), not by failing permanently.
 5. **App downloads (additive).** `GET /api/info` adds `androidApk: {url, size} | null` (the

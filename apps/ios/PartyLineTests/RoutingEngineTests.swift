@@ -30,6 +30,14 @@ final class RoutingEngineTests: XCTestCase {
 
     // Publisher side
 
+    func testRestoringRoutesChecksCurrentPermissions() {
+        let camera = roster.devices["C1"]!
+        XCTAssertTrue(RoutingEngine.canRestore(["g:camera", "d:P", "d:C2"], for: camera, roster: roster))
+        for target in ["g:backstage", "d:B1", "d:gone", "all"] {
+            XCTAssertFalse(RoutingEngine.canRestore(["g:camera", target], for: camera, roster: roster))
+        }
+    }
+
     func testProducerTalksToCamera() {
         let r = RoutingEngine.compute(roster: roster, me: me("P", targets: ["g:camera"]))
         XCTAssertEqual(r.allowedSubscribers, ["C1", "C2"])
@@ -76,30 +84,40 @@ final class RoutingEngineTests: XCTestCase {
 
     // Receiver side
 
+    // Who reaches whom is enforced by the publisher (allowedSubscribers); `audible` is the
+    // roster's view of it for the UI. Playback only applies local mutes (RELIABILITY.md R1).
+
     func testCameraHearsProducerTalkingToCamera() {
         let r = RoutingEngine.compute(roster: roster, me: me("C1"))
+        XCTAssertEqual(r.audible, ["P", "C2"])
         XCTAssertEqual(r.playback["P"]?.enabled, true)
-        XCTAssertEqual(r.playback["C2"]?.enabled, true)
-        XCTAssertEqual(r.playback["B1"]?.enabled, false)
     }
 
     func testBackstageDoesNotHearProducerTalkingToCamera() {
-        let r = RoutingEngine.compute(roster: roster, me: me("B1"))
-        XCTAssertEqual(r.playback["P"]?.enabled, false)
-        XCTAssertFalse(r.audible.contains("P"))
+        XCTAssertFalse(RoutingEngine.compute(roster: roster, me: me("P")).allowedSubscribers.contains("B1"))
+        XCTAssertFalse(RoutingEngine.compute(roster: roster, me: me("B1")).audible.contains("P"))
     }
 
     func testDirectTargetIsHeardOnlyByThatDevice() {
+        XCTAssertEqual(RoutingEngine.compute(roster: roster, me: me("P", targets: ["d:C2"])).allowedSubscribers, ["C2"])
         roster.devices["P"]!.live.talkTargets = ["d:C2"]
-        XCTAssertEqual(RoutingEngine.compute(roster: roster, me: me("C2")).playback["P"]?.enabled, true)
-        XCTAssertEqual(RoutingEngine.compute(roster: roster, me: me("C1")).playback["P"]?.enabled, false)
+        XCTAssertTrue(RoutingEngine.compute(roster: roster, me: me("C2")).audible.contains("P"))
+        XCTAssertFalse(RoutingEngine.compute(roster: roster, me: me("C1")).audible.contains("P"))
     }
 
     func testProducerListenFilter() {
         // P listens only to Camera: hears Camera talk, nothing from Backstage.
-        let r = RoutingEngine.compute(roster: roster, me: me("P", listen: ["camera"]))
-        XCTAssertEqual(r.playback["C1"]?.enabled, true)
-        XCTAssertEqual(r.playback["B1"]?.enabled, false)
+        roster.devices["P"]!.listenGroupIds = ["camera"]
+        XCTAssertTrue(RoutingEngine.compute(roster: roster, me: me("C1")).allowedSubscribers.contains("P"))
+        XCTAssertFalse(RoutingEngine.compute(roster: roster, me: me("B1")).allowedSubscribers.contains("P"))
+        XCTAssertEqual(RoutingEngine.compute(roster: roster, me: me("P")).audible, ["C1", "C2"])
+    }
+
+    func testDeliveredAudioPlaysWhenMyRosterIsStale() {
+        // C1 is really talking to d:B1 (so LiveKit delivers to B1) but B1 still has C1's old targets.
+        let r = RoutingEngine.compute(roster: roster, me: me("B1"))
+        XCTAssertFalse(r.audible.contains("C1"))
+        XCTAssertEqual(r.playback["C1"], .init(enabled: true, volume: 1))
     }
 
     func testAdminMutedTalkerIsNotPlayed() {

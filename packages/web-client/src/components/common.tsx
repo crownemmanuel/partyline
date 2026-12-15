@@ -1,13 +1,22 @@
 import type { Device, Group } from "@partyline/protocol";
-import { useStore, selectMe, setNoiseFilter, startAudio } from "../lib/session";
+import { useStore, selectMe, setNoiseFilter, startAudio, isRemote } from "../lib/session";
 import { routedToMe } from "../lib/routing";
 import { SparklesIcon, WaveIcon } from "./icons";
 
 export function ConnDot() {
   const ws = useStore((s) => s.ws);
-  const rtc = useStore((s) => s.rtc);
+  const local = useStore((s) => s.rtc);
+  const host = useStore(selectMe);
+  // a remote has no audio of its own: show the controlled host's audio link instead
+  const remote = isRemote();
+  const rtc = remote ? (host?.live.online ? (host.live.rtcConnected ? "connected" : "reconnecting") : "offline") : local;
   const ok = ws === "open" && rtc === "connected";
-  const label = ws !== "open" ? (ws === "reconnecting" ? "reconnecting" : "connecting") : rtc === "connected" ? "live" : rtc === "reconnecting" ? "audio reconnecting" : "audio connecting";
+  const label =
+    ws !== "open"
+      ? ws === "reconnecting" ? "reconnecting" : "connecting"
+      : rtc === "offline" ? "host app offline"
+      : rtc === "connected" ? (remote ? "host live" : "live")
+      : rtc === "reconnecting" ? (remote ? "host audio reconnecting" : "audio reconnecting") : "audio connecting";
   return (
     <span className="flex items-center gap-1.5 text-xs text-slate-400">
       <span className={`inline-block h-2.5 w-2.5 rounded-full ${ok ? "bg-green-500" : "animate-pulse bg-amber-500"}`} />

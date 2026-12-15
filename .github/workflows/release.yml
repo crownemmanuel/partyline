@@ -37,6 +37,8 @@ jobs:
       prerelease: ${{ steps.meta.outputs.prerelease }}
       release_id: ${{ steps.release.outputs.id }}
       notes: ${{ steps.meta.outputs.notes }}
+      apk_id: ${{ steps.android.outputs.id }}
+      apk_sha: ${{ steps.android.outputs.sha }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -90,7 +92,8 @@ jobs:
           - **macOS** (Apple silicon): `.dmg`, then the step above.
           - **Windows** (x64): `PartyLine_*_x64-setup.exe`. Not code-signed yet: if SmartScreen says "Windows protected your PC", choose *More info → Run anyway*.
           - **Linux** (x64): `.AppImage` (`chmod +x` it, then run; this one updates itself) or `.deb` (`sudo apt install ./PartyLine_*.deb`; update it with a newer .deb).
-          - Phones join from the browser, or with the iPhone / Android apps.
+          - **Android**: install the signed `partyline.apk` below or download it from the desktop host on your Wi-Fi.
+          - **iPhone**: use the iOS app or join from the browser.
 
           Installed desktop apps show *PartyLine x.y.z is available* and update when you press **Update**.
           EOF
@@ -116,6 +119,18 @@ jobs:
             exit 1
           fi
           echo "id=$id" >> "$GITHUB_OUTPUT"
+
+      - name: Verify the Android release staged before the tag push
+        id: android
+        env:
+          RELEASE_ID: ${{ steps.release.outputs.id }}
+        run: |
+          id="$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" --jq '.assets[] | select(.name == "partyline.apk" and .state == "uploaded") | .id')"
+          [[ "$id" =~ ^[0-9]+$ ]] || { echo "::error::Stage the signed partyline.apk on the draft release first (docs/RELEASES.md)."; exit 1; }
+          gh api -H "Accept: application/octet-stream" "repos/$GITHUB_REPOSITORY/releases/assets/$id" > partyline.apk
+          scripts/verify-apk.sh partyline.apk "${TAG#v}"
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+          echo "sha=$(sha256sum partyline.apk | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
   build:
     name: Build (${{ matrix.name }})
@@ -165,6 +180,15 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libfuse2t64
 
+      - name: Bundle the same verified Android APK on every desktop
+        env:
+          APK_ID: ${{ needs.prepare.outputs.apk_id }}
+          APK_SHA: ${{ needs.prepare.outputs.apk_sha }}
+        run: |
+          apk=apps/desktop/src-tauri/resources/partyline.apk
+          gh api -H "Accept: application/octet-stream" "repos/$GITHUB_REPOSITORY/releases/assets/$APK_ID" > "$apk"
+          node -e 'const hash = require("node:crypto").createHash("sha256").update(require("node:fs").readFileSync(process.argv[1])).digest("hex"); if (hash !== process.env.APK_SHA) throw Error("Android APK checksum mismatch")' "$apk"
+
       - name: LiveKit sidecar
         run: scripts/fetch-livekit.sh
 
@@ -195,6 +219,13 @@ jobs:
       # A draft cannot be found by its tag: work on the release by id.
       RELEASE: repos/${{ github.repository }}/releases/${{ needs.prepare.outputs.release_id }}
     steps:
+      - name: Check that the verified Android APK is still on the release
+        env:
+          APK_ID: ${{ needs.prepare.outputs.apk_id }}
+          APK_SHA: ${{ needs.prepare.outputs.apk_sha }}
+        run: |
+          gh api "$RELEASE" | jq -e --arg id "$APK_ID" --arg digest "sha256:$APK_SHA" '.assets[] | select(.name == "partyline.apk" and (.id|tostring) == $id and .digest == $digest)' > /dev/null
+
       - name: latest.json covers macOS, Windows and Linux
         run: |
           url="$(gh api "$RELEASE" --jq '.assets[] | select(.name == "latest.json") | .url')"

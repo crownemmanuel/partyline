@@ -192,7 +192,7 @@ near-instant, so the first syllable is not clipped. Never unpublish/republish on
 
 ### 4.4 Codec and latency settings
 
-- Opus, 48 kHz, mono, 32–48 kbps, 20 ms frames, DTX on, FEC on.
+- Opus, 48 kHz, mono, 48 kbps encoder ceiling, 20 ms frames, DTX on, FEC on.
 - Echo cancellation, noise suppression, auto gain: on (WebRTC built-ins).
 - Audio-only. No video, no simulcast. `red` (redundant encoding) on for Wi-Fi loss.
 - Expected mouth-to-ear on a decent 5 GHz LAN: 60–120 ms.
@@ -260,7 +260,7 @@ Device                                   Server
 
 Browsers only allow the microphone on HTTPS. There is no internet, so no public CA.
 
-- Server generates a **self-signed ECDSA cert on first run**, valid 10 years, SANs for the
+- Server generates a **self-signed ECDSA cert on first run**, valid 820 days, SANs for the
   LAN IP(s), `partyline.local` and the hostname. Stored and reused, so its fingerprint is
   stable.
 - **Native apps pin the fingerprint.** They learn it from mDNS TXT or the QR link, show it

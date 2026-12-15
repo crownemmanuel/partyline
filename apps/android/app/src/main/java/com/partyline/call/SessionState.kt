@@ -57,4 +57,10 @@ data class SessionState(
     val canTalk: Boolean get() = !hardMuted && !adminMuted && !held && phase != Phase.ENDED
     val producerOnline: Boolean get() = roster.values.any { it.isAdmin && it.id != myId && it.live.online }
     val headsetWarning: Boolean get() = route == OutputRoute.SPEAKER
+
+    /** Where my voice goes (server copy, updated optimistically by producer controls). */
+    val myTargets: List<String> get() = me?.live?.talkTargets ?: emptyList()
+
+    /** Producer controls: is my mic live to every one of these targets? */
+    fun isTalkingTo(t: List<String>): Boolean = micLive && !replyHeld && t.isNotEmpty() && t.all { it in myTargets }
 }

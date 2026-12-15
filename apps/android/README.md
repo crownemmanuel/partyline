@@ -32,7 +32,7 @@ or write `sdk.dir=…` into `local.properties`.
 - A debug build and a release build are signed with different keys, so switching between them
   needs an uninstall.
 
-Voice isolation uses `app/src/main/jniLibs/*/libdfjni.so`, which is checked in, so Rust is not
+Voice isolation uses `app/src/main/jniLibs/*/libdfjni.so`, which is built locally and excluded from Git, so Rust is not
 needed for a normal build. To rebuild it after changing `native/dfjni`, you need rustup and NDK r27:
 
 ```bash
@@ -54,7 +54,7 @@ core-telecom 1.0.1. Moving to SDK 37 needs AGP 9.1+, which is required by androi
 | `model/RoutingEngine.kt` | §5.1, pure; unit-tested against the ARCHITECTURE §4.1 table |
 | `net/Pinning.kt` | sha256 leaf pin / TOFU capture trust manager; one pinned OkHttp per server |
 | `net/ServerClient.kt` | `/api/info`, `/api/join`, `/api/session`, `/api/messages` |
-| `net/ControlSocket.kt` | `/api/ws`: auth, 15 s ping, 30 s pong watchdog, backoff 1-2-4-8-15 s (`net/Backoff.kt`) |
+| `net/ControlSocket.kt` | `/api/ws`: auth, 5 s ping, 12 s pong watchdog, backoff 1-2-4-8-15 s (`net/Backoff.kt`) |
 | `audio/RtcRetry.kt` | the same backoff for LiveKit connects; "Audio server unreachable, retrying" after 3 failures |
 | `discovery/NsdDiscovery.kt` | `_partyline._tcp` browse + resolve + TXT, multicast lock |
 | `audio/VoiceIsolation.kt`, `DeepFilter.kt` | DeepFilterNet3 as LiveKit's capture post-processor (JNI to `native/dfjni`) |
@@ -74,7 +74,7 @@ core-telecom 1.0.1. Moving to SDK 37 needs AGP 9.1+, which is required by androi
   signaling (via `LiveKitOverrides.okHttpClient`) refuse any other certificate. A QR whose `fp`
   matches the presented cert is trusted without a prompt. The host's "Get the app" QR
   (`#install&code=…&fp=…&id=…`) is accepted the same way as `#join?code=…`.
-- **Certificate change** (renewal about every 26 months, or a SAN/IP change; PROTOCOL proposed
+- **Certificate change** (renewal about every 26 months; PROTOCOL proposed
   change 4): a pin mismatch on REST or WS ends the session with `CERT_CHANGED`, and the app
   re-runs the trust check for the saved server, using mDNS `fp` when it is seen within 3 s. The
   "Certificate changed" prompt shows the new fingerprint. Trust re-pins it and rejoins with the
@@ -123,7 +123,9 @@ core-telecom 1.0.1. Moving to SDK 37 needs AGP 9.1+, which is required by androi
   missing, it falls back to WebRTC plus the platform suppressor (VOICE_COMMUNICATION source), and
   the button says "(basic)".
 - **Crew screen**: the same layout as the iOS app and the web client, on black, top to bottom:
-  - a header with the group name in the group colour, the server name and the device name;
+  - a header with the group name in the group colour, the server name and the device name, plus
+    a red **Leave** button (asks to confirm, keeps the pairing; same as the notification's hang-up)
+    and the Settings gear;
   - "Quiet" or "Talking: …";
   - the "Hold to talk | Tap on / off" switch, which sets `live.talkMode` and is locked with
     "Talk mode set by the producer" while `forcedTalkMode` is set;

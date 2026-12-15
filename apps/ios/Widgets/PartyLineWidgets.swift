@@ -51,7 +51,11 @@ struct PartyLineLiveActivity: Widget {
                     TalkingLine(state: s).font(.headline)
                 }
                 DynamicIslandExpandedRegion(.bottom) {
-                    MessageLine(state: s)
+                    HStack {
+                        MessageLine(state: s)
+                        Spacer(minLength: 0)
+                        LeaveButton(activityID: context.attributes.controlID)
+                    }
                 }
             } compactLeading: {
                 MicGlyph(mic: s.mic).font(.system(size: 14, weight: .bold))
@@ -99,6 +103,7 @@ private struct ActivityCard: View {
                 }
                 Spacer(minLength: 0)
                 MicButton(state: context.state, activityID: context.attributes.controlID, size: 44, showsCaption: false)
+                LeaveButton(activityID: context.attributes.controlID, compact: true)
             }
         } else {
             LockScreenView(context: context)
@@ -126,9 +131,31 @@ private struct LockScreenView: View {
                 TalkingLine(state: state).font(.headline)
                 MessageLine(state: state)
             }
+            LeaveButton(activityID: attributes.controlID)
         }
         .padding(14)
         .foregroundStyle(.white)
+    }
+}
+
+private struct LeaveButton: View {
+    let activityID: String?
+    var compact = false
+
+    var body: some View {
+        if #available(iOS 17, *), let activityID {
+            Button(intent: LeaveSessionIntent(activityID: activityID)) {
+                VStack(spacing: 2) {
+                    Image(systemName: "phone.down.fill")
+                        .foregroundStyle(.white)
+                        .frame(width: 44, height: 44)
+                        .background(.red, in: Circle())
+                    if !compact { Text("Leave").font(.caption2.weight(.semibold)) }
+                }
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Leave session")
+        }
     }
 }
 

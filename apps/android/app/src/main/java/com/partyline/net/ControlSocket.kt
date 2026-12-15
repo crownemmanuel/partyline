@@ -24,7 +24,7 @@ import okhttp3.WebSocketListener
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * The control WebSocket `/api/ws` (§3): auth first, ping every 15 s, reconnect with backoff
+ * The control WebSocket `/api/ws` (§3): auth first, ping every 5 s, reconnect with backoff
  * 1, 2, 4, 8, 15, 15… s (§6.6). Decoded server messages come out of [events].
  */
 class ControlSocket(
@@ -127,6 +127,7 @@ class ControlSocket(
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
+                if (closed.isCompleted) return
                 val event = try {
                     ProtocolCodec.decode(text)
                 } catch (e: Exception) {
@@ -198,8 +199,8 @@ class ControlSocket(
 
     companion object {
         private const val TAG = "ControlSocket"
-        const val PING_INTERVAL_MS = 15_000L
-        const val PONG_TIMEOUT_MS = 30_000L
+        const val PING_INTERVAL_MS = 5_000L
+        const val PONG_TIMEOUT_MS = 12_000L
         const val AUTH_TIMEOUT_MS = 8_000L
 
         /** Delay after the n-th consecutive failure (1-based): 1, 2, 4, 8, 15, 15… s. */

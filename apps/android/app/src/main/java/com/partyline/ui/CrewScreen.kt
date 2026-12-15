@@ -27,6 +27,9 @@ import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.CallEnd
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Badge
 import androidx.compose.material3.FilledTonalButton
@@ -74,22 +77,33 @@ import com.partyline.ui.theme.PlColors
  * talk-mode switch, big talk button, Mic / Speaker tiles, voice isolation, messages (a floating panel drawn over this screen by PartyLineRoot).
  */
 @Composable
-fun CrewScreen(state: SessionState, session: IntercomSession, onSettings: () -> Unit, onFixBattery: () -> Unit = {}) {
+fun CrewScreen(state: SessionState, session: IntercomSession, onSettings: () -> Unit, onLeave: () -> Unit, onFixBattery: () -> Unit = {}) {
     Column(
         Modifier.fillMaxSize().background(Color.Black).padding(horizontal = 16.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Header(state, onSettings)
+        Header(state, onSettings, onLeave)
         Banners(state, session)
         BatteryBanner(onFixBattery)
         TalkingNow(state)
+        val producer = state.me?.isAdmin == true
+        if (producer) {
+            // admins get the producer panel: one press talks to everyone, a group or a person
+            ProducerPanel(state, session, Modifier.weight(1f))
+        }
         TalkModeSwitch(state, session)
+        if (producer) {
+            Text(
+                "Talk button goes to: " + state.myTargets.ifEmpty { listOf("") }.joinToString { if (it.isEmpty()) "nobody" else session.targetLabel(it) },
+                fontSize = 12.sp, color = PlColors.Muted, maxLines = 1,
+            )
+        }
         TalkButton(
             state,
             // Like iOS: talking clears the user's own mute instead of refusing.
             onPress = { if (state.hardMuted) session.setHardMute(false); session.talkPressed() },
             onRelease = session::talkReleased,
-            modifier = Modifier.weight(1f),
+            modifier = if (producer) Modifier.height(104.dp) else Modifier.weight(1f),
         )
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             MicTile(state, session, Modifier.weight(1f))
@@ -107,7 +121,9 @@ fun CrewScreen(state: SessionState, session: IntercomSession, onSettings: () -> 
 }
 
 @Composable
-private fun Header(state: SessionState, onSettings: () -> Unit) {
+private fun Header(state: SessionState, onSettings: () -> Unit, onLeave: () -> Unit) {
+    var confirmLeave by remember { mutableStateOf(false) }
+    if (confirmLeave) LeaveDialog(onLeave = { confirmLeave = false; onLeave() }, onStay = { confirmLeave = false })
     Row(verticalAlignment = Alignment.Top) {
         Column(Modifier.weight(1f)) {
             Text(
@@ -132,9 +148,29 @@ private fun Header(state: SessionState, onSettings: () -> Unit) {
                 Spacer(Modifier.width(6.dp))
                 Text(label, color = color, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
             }
-            IconButton(onClick = onSettings) { Icon(Icons.Default.Settings, "Settings") }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = { confirmLeave = true }) {
+                    Icon(Icons.Default.CallEnd, null, tint = PlColors.Live, modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Leave", color = PlColors.Live, fontWeight = FontWeight.SemiBold)
+                }
+                // Explicit tint: the live screen is black whatever the system theme.
+                IconButton(onClick = onSettings) { Icon(Icons.Default.Settings, "Settings", tint = Color.White) }
+            }
         }
     }
+}
+
+/** Leaving ends the call for this device; the pairing is kept, so rejoining needs no code. */
+@Composable
+private fun LeaveDialog(onLeave: () -> Unit, onStay: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onStay,
+        title = { Text("Leave the line?") },
+        text = { Text("You will stop hearing the crew. You can rejoin from the start screen without a new code.") },
+        confirmButton = { TextButton(onClick = onLeave) { Text("Leave", color = PlColors.Live) } },
+        dismissButton = { TextButton(onClick = onStay) { Text("Stay") } },
+    )
 }
 
 @Composable
@@ -246,7 +282,7 @@ private fun TalkButton(state: SessionState, onPress: () -> Unit, onRelease: () -
     Box(
         modifier
             .fillMaxWidth()
-            .heightIn(min = 140.dp)
+            .heightIn(min = 96.dp)
             .clip(RoundedCornerShape(28.dp))
             .background(bg)
             .semantics { role = Role.Button; contentDescription = label }
@@ -256,9 +292,12 @@ private fun TalkButton(state: SessionState, onPress: () -> Unit, onRelease: () -
                     awaitFirstDown(requireUnconsumed = false)
                     view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
                     press()
-                    waitForUpOrCancellation()
-                    view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_RELEASE)
-                    release()
+                    try {
+                        waitForUpOrCancellation()
+                    } finally {
+                        release()
+                        view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_RELEASE)
+                    }
                 }
             },
         contentAlignment = Alignment.Center,
@@ -363,6 +402,6 @@ private fun MessagesButton(state: SessionState, onClick: () -> Unit) {
     }
 }
 
-private fun parseHex(hex: String): Color? = runCatching {
+internal fun parseHex(hex: String): Color? = runCatching {
     Color(android.graphics.Color.parseColor(if (hex.startsWith("#")) hex else "#$hex"))
 }.getOrNull()

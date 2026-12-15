@@ -30,6 +30,7 @@ struct PartyLineActivityAttributes: ActivityAttributes {
 }
 
 extension Notification.Name {
+    static let partyLineLeaveSession = Notification.Name("partyline.leaveSession")
     static let partyLineSetActivityMic = Notification.Name("partyline.setActivityMic")
 }
 
@@ -50,6 +51,21 @@ struct SetActivityMicIntent: LiveActivityIntent {
     @MainActor
     func perform() async throws -> some IntentResult {
         NotificationCenter.default.post(name: .partyLineSetActivityMic, object: self)
+        return .result()
+    }
+}
+
+@available(iOS 17.0, *)
+struct LeaveSessionIntent: LiveActivityIntent {
+    static var title: LocalizedStringResource = "Leave session"
+
+    @Parameter(title: "Activity") var activityID: String
+    init() {}
+    init(activityID: String) { self.activityID = activityID }
+
+    @MainActor
+    func perform() async throws -> some IntentResult {
+        NotificationCenter.default.post(name: .partyLineLeaveSession, object: activityID)
         return .result()
     }
 }

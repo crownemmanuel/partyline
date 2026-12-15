@@ -16,7 +16,7 @@ final class ControlSocket {
     private let delegate: PinningDelegate
     private var task: URLSessionWebSocketTask?
     private var pingTask: Task<Void, Never>?
-    private var lastInbound = Date()
+    private var lastPong = Date()
     private var nextId = 0
     private var closed = false
 
@@ -49,15 +49,15 @@ final class ControlSocket {
     func connect(deviceToken: String) {
         guard let task, !closed else { return }
         task.resume()
-        lastInbound = Date()
+        lastPong = Date()
         send(.auth(deviceToken: deviceToken))
         receiveLoop()
         pingTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 15_000_000_000)
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
                 guard let self, !Task.isCancelled else { return }
-                if Date().timeIntervalSince(self.lastInbound) > 30 {
-                    self.finish("no pong for 30 s")
+                if Date().timeIntervalSince(self.lastPong) > 12 {
+                    self.finish("no pong for 12 s")
                     return
                 }
                 self.send(.ping)
@@ -94,7 +94,6 @@ final class ControlSocket {
                 case let .failure(error):
                     self.finish(error.localizedDescription)
                 case let .success(message):
-                    self.lastInbound = Date()
                     let data: Data
                     switch message {
                     case let .string(s): data = Data(s.utf8)
@@ -102,7 +101,12 @@ final class ControlSocket {
                     @unknown default: data = Data()
                     }
                     do {
-                        self.continuation.yield(.event(try ServerEvent.decode(data)))
+                        let event = try ServerEvent.decode(data)
+                        switch event {
+                        case .pong, .welcome: self.lastPong = Date()
+                        default: break
+                        }
+                        self.continuation.yield(.event(event))
                     } catch {
                         self.log.error("decode failed: \(error.localizedDescription) \(String(decoding: data.prefix(300), as: UTF8.self))")
                     }

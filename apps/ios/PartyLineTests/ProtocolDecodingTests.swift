@@ -115,8 +115,9 @@ final class ProtocolDecodingTests: XCTestCase {
         let fx = try json(sample("fixtures.json"))
         let req = JoinRequest(joinCode: "483920", deviceId: fx["sampleDeviceId"] as! String, displayName: "Camera 2")
         let mine = try json(JSONEncoder().encode(req))
-        let theirs = try json(sample("rest/join.request.json"))
-        XCTAssertEqual(mine, theirs)
+        var theirs = try json(sample("rest/join.request.json")) as! [String: Any]
+        theirs["appVersion"] = API.appVersion
+        XCTAssertEqual(mine, theirs as NSDictionary)
     }
 
     // MARK: Client → server (compare type + payload; ts/id are per-send)
@@ -125,7 +126,9 @@ final class ProtocolDecodingTests: XCTestCase {
         let mine = try json(msg.encode(id: nil))
         let theirs = try json(sample(path))
         XCTAssertEqual(mine["type"] as? String, theirs["type"] as? String, path, file: file, line: line)
-        XCTAssertEqual(mine["payload"] as? NSDictionary, theirs["payload"] as? NSDictionary, path, file: file, line: line)
+        var expected = theirs["payload"] as! [String: Any]
+        if expected["appVersion"] != nil { expected["appVersion"] = API.appVersion }
+        XCTAssertEqual(mine["payload"] as? NSDictionary, expected as NSDictionary, path, file: file, line: line)
         XCTAssertNotNil(mine["ts"], file: file, line: line)
     }
 

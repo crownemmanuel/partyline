@@ -17,7 +17,7 @@ android {
         // always installs over an older one. Override with -Ppartyline.versionCode=N.
         versionCode = providers.gradleProperty("partyline.versionCode").orNull?.toInt()
             ?: ((System.currentTimeMillis() / 60_000L) - 29_453_760L).toInt()
-        versionName = "0.2.0"
+        versionName = "0.2.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 

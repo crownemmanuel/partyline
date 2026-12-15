@@ -28,8 +28,8 @@ final class CallController: NSObject, ObservableObject {
     }()
     private lazy var controller = CXCallController()
     private let audio: AudioSessionController
+    private var endingCallID: UUID?
     private(set) var callId: UUID?
-    private var endingLocally = false
 
     var isInCall: Bool { callId != nil }
 
@@ -51,25 +51,49 @@ final class CallController: NSObject, ObservableObject {
             provider.setDelegate(self, queue: nil)
             controller.callObserver.setDelegate(self, queue: nil)
         } else {
-            audio.onInterruption = { [weak self] began, shouldResume in
+            audio.onInterruption = { [weak self] began, _ in
                 guard let self, self.callId != nil else { return }
                 if began {
+                    self.resumeRetry?.cancel()
                     self.audio.didDeactivate()
                     self.onHoldChanged?(true)
-                } else if shouldResume {
-                    self.resumeAudioIfNeeded()
+                } else {
+                    // `shouldResume` is a hint for media players. An intercom in a pocket must come
+                    // back by itself: without it the phone stayed deaf and mute until the app was
+                    // opened (RELIABILITY.md R4). Retry while another app still holds the session.
+                    self.resumeWithRetry()
                 }
             }
         }
     }
 
-    func resumeAudioIfNeeded() {
-        guard !Self.useCallKit, isInCall, !audio.isActive else { return }
+    @discardableResult
+    func resumeAudioIfNeeded() -> Bool {
+        guard !Self.useCallKit, isInCall, !audio.isActive else { return true }
         do {
             try audio.activateWithoutCallKit()
+            resumeRetry?.cancel()
             onHoldChanged?(false)
+            return true
         } catch {
             log.error("resume intercom audio failed: \(error.localizedDescription)")
+            return false
+        }
+    }
+
+    private var resumeRetry: Task<Void, Never>?
+
+    /// After an interruption ends: resume now, then every few seconds for a while if the session
+    /// is still taken (a call that just ended, Siri, another app's recording).
+    private func resumeWithRetry() {
+        resumeRetry?.cancel()
+        if resumeAudioIfNeeded() { return }
+        resumeRetry = Task { [weak self] in
+            for delay in [1.0, 2, 4, 8, 15, 15, 15, 15] {
+                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                guard !Task.isCancelled, let self else { return }
+                if self.resumeAudioIfNeeded() { return }
+            }
         }
     }
 
@@ -121,11 +145,11 @@ final class CallController: NSObject, ObservableObject {
 
     func end() async {
         guard let id = callId else { return }
-        endingLocally = true
-        defer { endingLocally = false }
         if Self.useCallKit {
             do {
+                endingCallID = id
                 try await controller.request(CXTransaction(action: CXEndCallAction(call: id)))
+                if callId == id { finishEnded() }
             } catch {
                 provider.reportCall(with: id, endedAt: Date(), reason: .remoteEnded)
                 finishEnded()
@@ -150,6 +174,7 @@ final class CallController: NSObject, ObservableObject {
     }
 
     private func finishEnded() {
+        resumeRetry?.cancel()
         callId = nil
         isMuted = false
         state = .idle
@@ -197,9 +222,11 @@ extension CallController: CXProviderDelegate {
 
     nonisolated func provider(_ provider: CXProvider, perform action: CXEndCallAction) {
         Task { @MainActor in
-            let local = self.endingLocally
-            self.finishEnded()
+            let local = self.endingCallID == action.callUUID
+            if local { self.endingCallID = nil }
             action.fulfill()
+            guard self.callId == action.callUUID else { return }
+            self.finishEnded()
             if !local { self.onEnded?() }
         }
     }

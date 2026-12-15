@@ -11,6 +11,8 @@ struct RoutingEngine {
         /// Device ids allowed to subscribe to my mic (publisher side, server-enforced by LiveKit).
         var allowedSubscribers: Set<String>
         /// Per remote device id: whether to play its audio and at what volume (receiver side).
+        /// Not gated on the roster's route: LiveKit only delivers what the publisher allowed, and
+        /// our copy of their talkTargets can be stale (docs/RELIABILITY.md R1).
         var playback: [String: Playback]
 
         /// Remote devices I would hear right now, ignoring local speaker mute.
@@ -24,6 +26,18 @@ struct RoutingEngine {
         var talkTargets: [TargetRef]
         var listenGroupIds: [String]
         var speakerMuted: Bool
+    }
+
+    /// Never redirect a live mic to a fallback group if the original route vanished.
+    static func canRestore(_ targets: [TargetRef], for me: Device, roster: Roster) -> Bool {
+        targets.allSatisfy { target in
+            let id = String(target.dropFirst(2))
+            if target.hasPrefix("g:") {
+                return roster.group(id) != nil && (me.isAdmin || me.canTalkGroupIds.contains(id))
+            }
+            guard target.hasPrefix("d:"), let d = roster.devices[id] else { return false }
+            return me.isAdmin || d.isAdmin || me.canTalkGroupIds.contains(d.groupId)
+        }
     }
 
     static func compute(roster: Roster,
@@ -47,7 +61,7 @@ struct RoutingEngine {
                 me.listenGroupIds.contains(where: { theirTargets.contains(Target.group($0)) })
                     || theirTargets.contains(Target.device(me.id)))
             if hear { audible.insert(d.id) }
-            playback[d.id] = Playback(enabled: hear && !me.speakerMuted && !localMute.contains(d.id),
+            playback[d.id] = Playback(enabled: !d.adminMuted && !me.speakerMuted && !localMute.contains(d.id),
                                       volume: localVolume[d.id] ?? 1.0)
         }
         return Result(allowedSubscribers: allowed, playback: playback, audible: audible)

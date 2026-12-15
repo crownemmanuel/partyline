@@ -22,6 +22,16 @@ pub struct Session {
     pub tx: mpsc::UnboundedSender<Out>,
 }
 
+/// A remote-control connection (PROTOCOL §3.6): a browser (e.g. an iPad) driving one admin
+/// device's talk/listen controls. It has no audio; commands are relayed to the device's own
+/// session, which applies them to its mic and speakers.
+pub struct RemoteSession {
+    pub device_id: String,
+    pub tx: mpsc::UnboundedSender<Out>,
+    /// this remote last switched the device's mic on (released if the remote drops)
+    pub mic_on: bool,
+}
+
 pub enum Effect {
     Mute(String),
     Remove(String),
@@ -46,6 +56,10 @@ pub struct World {
     pub live: HashMap<String, Live>,
     pub messages: Vec<Message>,
     pub sessions: HashMap<String, Session>,
+    /// remote-control connections, by connection number
+    pub remotes: HashMap<u64, RemoteSession>,
+    /// remote-control link token per admin device (kv `remote_links`)
+    pub remote_links: HashMap<String, String>,
     pub rate: RateLimiter,
     pub fingerprint: String,
     upserts: HashMap<String, (Instant, bool)>,
@@ -134,6 +148,7 @@ impl World {
         let groups = db.groups()?;
         let devices = db.devices()?.into_iter().map(|d| (d.id.clone(), d)).collect();
         let messages = db.recent_messages(2000)?;
+        let remote_links = db.kv_get("remote_links")?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
         Ok(World {
             db,
             server,
@@ -143,6 +158,8 @@ impl World {
             live: HashMap::new(),
             messages,
             sessions: HashMap::new(),
+            remotes: HashMap::new(),
+            remote_links,
             rate: RateLimiter::default(),
             fingerprint,
             upserts: HashMap::new(),
@@ -367,30 +384,55 @@ impl World {
 
     // ---------------------------------------------------------------- sending
 
+    /// Every connection that sees what device `id` sees: its own session plus its remotes.
+    fn conns(&self) -> impl Iterator<Item = (&str, &mpsc::UnboundedSender<Out>)> {
+        self.sessions
+            .iter()
+            .map(|(id, s)| (id.as_str(), &s.tx))
+            .chain(self.remotes.values().map(|r| (r.device_id.as_str(), &r.tx)))
+    }
     pub fn send_to(&self, id: &str, kind: &str, payload: Value) {
-        if let Some(s) = self.sessions.get(id) {
-            let _ = s.tx.send(Out::Text(envelope(kind, payload)));
+        let text = envelope(kind, payload);
+        for (_, tx) in self.conns().filter(|(d, _)| *d == id) {
+            let _ = tx.send(Out::Text(text.clone()));
         }
+    }
+    /// Only the device's own session (not its remotes).
+    pub fn send_to_device(&self, id: &str, kind: &str, payload: Value) -> bool {
+        self.sessions.get(id).map_or(false, |s| s.tx.send(Out::Text(envelope(kind, payload))).is_ok())
+    }
+    /// Only the remotes controlling device `id`.
+    pub fn send_to_remotes(&self, id: &str, kind: &str, payload: Value) {
+        let text = envelope(kind, payload);
+        for r in self.remotes.values().filter(|r| r.device_id == id) {
+            let _ = r.tx.send(Out::Text(text.clone()));
+        }
+    }
+    pub fn remote_count(&self, id: &str) -> usize {
+        self.remotes.values().filter(|r| r.device_id == id).count()
+    }
+    pub fn save_remote_links(&self) {
+        let _ = self.db.kv_set("remote_links", &serde_json::to_string(&self.remote_links).unwrap());
     }
     pub fn broadcast(&self, kind: &str, payload: Value) {
         let text = envelope(kind, payload);
-        for s in self.sessions.values() {
-            let _ = s.tx.send(Out::Text(text.clone()));
+        for (_, tx) in self.conns() {
+            let _ = tx.send(Out::Text(text.clone()));
         }
     }
     pub fn broadcast_admins(&self, kind: &str, payload: Value) {
-        for (id, s) in &self.sessions {
+        for (id, tx) in self.conns() {
             if self.is_admin(id) {
-                let _ = s.tx.send(Out::Text(envelope(kind, payload.clone())));
+                let _ = tx.send(Out::Text(envelope(kind, payload.clone())));
             }
         }
     }
     pub fn broadcast_server(&self) {
         let admin = serde_json::to_value(self.server_info(true)).unwrap();
         let crew = serde_json::to_value(self.server_info(false)).unwrap();
-        for (id, s) in &self.sessions {
+        for (id, tx) in self.conns() {
             let p = if self.is_admin(id) { admin.clone() } else { crew.clone() };
-            let _ = s.tx.send(Out::Text(envelope("server.updated", p)));
+            let _ = tx.send(Out::Text(envelope("server.updated", p)));
         }
     }
     pub fn notice(&self, id: &str, kind: &str, text: &str) {
@@ -423,10 +465,10 @@ impl World {
         if let Err(e) = self.db.insert_message(&m) {
             tracing::error!("db insert message: {e}");
         }
-        for (id, s) in &self.sessions {
+        for (id, tx) in self.conns() {
             if let Some(d) = self.devices.get(id) {
                 if Self::visible_to(&m, d) {
-                    let _ = s.tx.send(Out::Text(envelope("message", Self::message_view(&m, d.is_admin))));
+                    let _ = tx.send(Out::Text(envelope("message", Self::message_view(&m, d.is_admin))));
                 }
             }
         }

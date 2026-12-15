@@ -27,7 +27,7 @@ same as iOS — a crew phone that stays on the line for a shift, screen locked.
 |---|---|
 | `discovery/NsdDiscovery.kt` | `NsdManager.discoverServices("_partyline._tcp")`, resolve, read TXT (`id`, `name`, `fp`); acquire `WifiManager.MulticastLock` while discovering |
 | `net/ServerClient.kt` | OkHttp with a `CertificatePinner` / custom `X509TrustManager` pinned to the saved sha256 per `serverId` (TOFU prompt on first connect); REST calls |
-| `net/ControlSocket.kt` | OkHttp WebSocket `/api/ws`: auth, envelopes, ping 15 s, backoff reconnect, `Flow` of events |
+| `net/ControlSocket.kt` | OkHttp WebSocket `/api/ws`: auth, envelopes, ping 5 s, backoff reconnect, `Flow` of events |
 | `model/` | `Device`, `Group`, `Settings`, `Message` per PROTOCOL §3.4; `RoutingEngine` per §5.1 |
 | `audio/RoomController.kt` | LiveKit `Room` connect to `wss://host:8443/rtc`, publish mic once (muted), `setTrackSubscriptionPermissions`, enable/volume per routing, speaking → `status`. `AudioManager` mode `MODE_IN_COMMUNICATION`, prefer wired/Bluetooth SCO route, report route |
 | `call/IntercomService.kt` | Foreground service started on join, stopped on leave. Owns `RoomController` + `ControlSocket` so they survive the Activity. Posts the ongoing `Notification.CallStyle.forOngoingCall` with actions Mute/Unmute, Speaker, Leave, and a "Quick reply" action opening the messages sheet |

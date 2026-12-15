@@ -52,6 +52,9 @@ pub async fn session(core: Arc<Core>, socket: WebSocket) {
                 let _ = writer.await;
                 return;
             }
+            if let Some(rt) = msg["payload"]["remoteToken"].as_str() {
+                return remote_session(core, rt.to_string(), msg.get("id").cloned(), tx, stream, writer, conn).await;
+            }
             let token = msg["payload"]["deviceToken"].as_str().unwrap_or("").to_string();
             let app_version = msg["payload"]["appVersion"].as_str().map(str::to_string);
             let res = core.with(|w| -> Result<String, Err> {
@@ -74,7 +77,8 @@ pub async fn session(core: Arc<Core>, socket: WebSocket) {
                 w.live_mut(&d.id).online = true;
                 let tok = core.lk.participant_token(&w.devices[&d.id]);
                 let welcome = w.welcome(&d.id, tok);
-                w.send_to(&d.id, "welcome", welcome);
+                w.send_to_device(&d.id, "welcome", welcome);
+                w.remotes_changed(&d.id);
                 w.upsert(&d.id, true);
                 tracing::info!("ws: {} online", w.devices[&d.id].display_name);
                 Ok(d.id)
@@ -111,7 +115,7 @@ pub async fn session(core: Arc<Core>, socket: WebSocket) {
                 core.with(|w| {
                     if let Some(d) = w.devices.get(&id).filter(|d| !d.revoked) {
                         let t = core.lk.participant_token(d);
-                        w.send_to(&id, "token.refreshed", json!({ "livekitToken": t }));
+                        w.send_to_device(&id, "token.refreshed", json!({ "livekitToken": t }));
                     }
                 });
             }
@@ -154,7 +158,16 @@ pub async fn session(core: Arc<Core>, socket: WebSocket) {
                 if code == "revoked" {
                     break;
                 }
-                reply_err(&tx, id_v.as_ref(), code, &m)
+                reply_err(&tx, id_v.as_ref(), code, &m);
+                if kind == "state.set" {
+                    // nothing was applied: send the speaker the server's copy so its optimistic
+                    // targets can't drift from what everyone else routes on (RELIABILITY R1/R3)
+                    core.with(|w| {
+                        if let Some(v) = w.view(&device_id) {
+                            w.send_to(&device_id, "device.upsert", serde_json::to_value(v).unwrap());
+                        }
+                    });
+                }
             }
         }
     }
@@ -257,8 +270,10 @@ fn handle(w: &mut World, core: &Arc<Core>, me_id: &str, kind: &str, p: &Value, i
             };
             let mut immediate = false;
             if let Some(l) = listen {
-                w.devices.get_mut(me_id).unwrap().listen_group_ids = l;
-                w.save_device(me_id);
+                if l != me.listen_group_ids {
+                    w.devices.get_mut(me_id).unwrap().listen_group_ids = l;
+                    w.save_device(me_id);
+                }
                 immediate = true;
             }
             let forced = me.forced_talk_mode.clone();
@@ -353,7 +368,7 @@ fn handle(w: &mut World, core: &Arc<Core>, me_id: &str, kind: &str, p: &Value, i
         }
         "token.refresh" => {
             let t = core.lk.participant_token(&me);
-            w.send_to(me_id, "token.refreshed", json!({ "livekitToken": t }));
+            w.send_to_device(me_id, "token.refreshed", json!({ "livekitToken": t }));
             Ok(())
         }
 
@@ -417,6 +432,9 @@ fn handle(w: &mut World, core: &Arc<Core>, me_id: &str, kind: &str, p: &Value, i
             }
             if let Some(a) = p.get("isAdmin").and_then(Value::as_bool) {
                 w.devices.get_mut(&tid).unwrap().is_admin = a;
+                if !a {
+                    w.drop_remotes(&tid);
+                }
             }
             if let Some(f) = forced {
                 if f != t.forced_talk_mode {
@@ -434,7 +452,7 @@ fn handle(w: &mut World, core: &Arc<Core>, me_id: &str, kind: &str, p: &Value, i
                 // the admin flag changes what this device's snapshot contains: send a fresh one
                 let tok = core.lk.participant_token(&w.devices[&tid]);
                 let wel = w.welcome(&tid, tok);
-                w.send_to(&tid, "welcome", wel);
+                w.send_to_device(&tid, "welcome", wel);
             }
             Ok(())
         }
@@ -468,6 +486,7 @@ fn handle(w: &mut World, core: &Arc<Core>, me_id: &str, kind: &str, p: &Value, i
                 let _ = s.tx.send(Out::Close(4004, "removed".into()));
             }
             w.live.remove(&tid);
+            w.drop_remotes(&tid);
             w.effects.push(Effect::Remove(tid.clone()));
             w.broadcast("device.removed", json!({ "deviceId": tid }));
             Ok(())
@@ -634,6 +653,184 @@ fn handle(w: &mut World, core: &Arc<Core>, me_id: &str, kind: &str, p: &Value, i
             }
             Ok(())
         }
+
+        // ------------------------------------------------------------ remote control (§3.6)
+        "admin.remote.link" => {
+            require_admin(w, me_id)?;
+            let rotate = p["rotate"].as_bool().unwrap_or(false);
+            if rotate {
+                w.drop_remotes(me_id);
+            }
+            if rotate || !w.remote_links.contains_key(me_id) {
+                w.remote_links.insert(me_id.to_string(), random_token());
+                w.save_remote_links();
+            }
+            let token = w.remote_links[me_id].clone();
+            let count = w.remote_count(me_id);
+            w.send_to_device(me_id, "remote.link", json!({ "token": token, "count": count }));
+            Ok(())
+        }
+        // the device tells its remotes its local listening mix (solo / per-device mute / volumes)
+        "remote.mix" => {
+            w.send_to_remotes(me_id, "remote.mix", p.clone());
+            Ok(())
+        }
         other => Err(err("bad_request", format!("unknown type {other}"))),
     }
+}
+
+impl World {
+    /// Disconnect every remote of a device (link rotated, device removed or no longer admin).
+    pub fn drop_remotes(&mut self, id: &str) {
+        if self.remote_links.remove(id).is_some() {
+            self.save_remote_links();
+        }
+        if self.remotes.values().any(|r| r.device_id == id && r.mic_on) {
+            self.send_to_device(id, "remote.control", json!({ "micLive": false }));
+        }
+        self.remotes.retain(|_, r| {
+            if r.device_id == id {
+                let _ = r.tx.send(Out::Close(4006, "remote link revoked".into()));
+                false
+            } else {
+                true
+            }
+        });
+    }
+    fn remotes_changed(&self, id: &str) {
+        self.send_to_device(id, "remote.attached", json!({ "count": self.remote_count(id) }));
+    }
+}
+
+/// Fields of `state.set` / `remote.control` a remote may drive on its device.
+const REMOTE_FIELDS: &[&str] = &["talkTargets", "micLive", "talkMode", "speakerMuted", "listenGroupIds", "mix"];
+
+/// A remote-control connection (PROTOCOL §3.6). It sees what its admin device sees and drives that
+/// device's talk/listen controls by relaying `remote.control` to the device's own session; it has
+/// no audio of its own. Text, signals and admin commands run as the device.
+async fn remote_session(
+    core: Arc<Core>,
+    token: String,
+    auth_id: Option<Value>,
+    tx: mpsc::UnboundedSender<Out>,
+    mut stream: futures_util::stream::SplitStream<WebSocket>,
+    writer: tokio::task::JoinHandle<()>,
+    conn: u64,
+) {
+    let res = core.with(|w| -> Result<String, Err> {
+        let id = w
+            .remote_links
+            .iter()
+            .find(|(_, t)| !token.is_empty() && constant_eq(t, &token))
+            .map(|(id, _)| id.clone())
+            .ok_or_else(|| err("invalid_token", "This remote link is no longer valid"))?;
+        if !w.is_admin(&id) {
+            return Err(err("invalid_token", "This remote link is no longer valid"));
+        }
+        w.remotes.insert(conn, RemoteSession { device_id: id.clone(), tx: tx.clone(), mic_on: false });
+        let mut welcome = w.welcome(&id, String::new());
+        welcome["remote"] = json!(true);
+        let _ = tx.send(Out::Text(envelope("welcome", welcome)));
+        w.remotes_changed(&id);
+        tracing::info!("ws: remote control attached to {}", w.devices[&id].display_name);
+        Ok(id)
+    });
+    let device_id = match res {
+        Ok(id) => {
+            if let Some(i) = &auth_id {
+                let _ = tx.send(Out::Text(envelope("ack", json!({ "replyTo": i }))));
+            }
+            id
+        }
+        Err((code, m)) => {
+            let mut p = json!({ "code": code, "message": m });
+            if let Some(i) = auth_id {
+                p["replyTo"] = i;
+            }
+            let _ = tx.send(Out::Text(envelope("error", p)));
+            let _ = tx.send(Out::Close(4001, code.into()));
+            let _ = writer.await;
+            return;
+        }
+    };
+
+    loop {
+        let next = tokio::time::timeout(Duration::from_secs(45), stream.next()).await;
+        let text = match next {
+            Ok(Some(Ok(WsMsg::Text(t)))) => t,
+            Ok(Some(Ok(WsMsg::Ping(_) | WsMsg::Pong(_) | WsMsg::Binary(_)))) => continue,
+            _ => break,
+        };
+        let Ok(msg) = serde_json::from_str::<Value>(&text) else { continue };
+        let id_v = msg.get("id").cloned();
+        let kind = msg["type"].as_str().unwrap_or("").to_string();
+        let payload = msg.get("payload").cloned().unwrap_or(json!({}));
+        if kind == "ping" {
+            let mut env = json!({ "type": "pong", "ts": now_iso(), "payload": {} });
+            if let Some(i) = &id_v {
+                env["id"] = i.clone();
+            }
+            let _ = tx.send(Out::Text(env.to_string()));
+            continue;
+        }
+        let res = core.with(|w| -> Result<(), Err> {
+            if !w.remotes.contains_key(&conn) || !w.is_admin(&device_id) {
+                return Err(err("revoked", "remote link revoked"));
+            }
+            match kind.as_str() {
+                "state.set" | "remote.control" => {
+                    let mut cmd = serde_json::Map::new();
+                    for f in REMOTE_FIELDS {
+                        if let Some(v) = payload.get(*f) {
+                            cmd.insert(f.to_string(), v.clone());
+                        }
+                    }
+                    if !w.send_to_device(&device_id, "remote.control", Value::Object(cmd)) {
+                        return Err(err("offline", "The host app is offline"));
+                    }
+                    if let Some(on) = payload.get("micLive").and_then(Value::as_bool) {
+                        // Only the last controller to open the mic owns its release.
+                        for (key, r) in w.remotes.iter_mut().filter(|(_, r)| r.device_id == device_id) {
+                            r.mic_on = on && *key == conn;
+                        }
+                    }
+                    Ok(())
+                }
+                "message.send" | "message.ack" | "signal.send" => handle(w, &core, &device_id, &kind, &payload, id_v.as_ref()),
+                k if k.starts_with("admin.") && k != "admin.remote.link" => handle(w, &core, &device_id, &kind, &payload, id_v.as_ref()),
+                other => Err(err("bad_request", format!("{other} is not available on a remote"))),
+            }
+        });
+        match res {
+            Ok(()) => {
+                if let Some(i) = &id_v {
+                    let _ = tx.send(Out::Text(envelope("ack", json!({ "replyTo": i }))));
+                }
+            }
+            Err(("revoked", _)) => break,
+            Err((code, m)) => {
+                let mut p = json!({ "code": code, "message": m });
+                if let Some(i) = &id_v {
+                    p["replyTo"] = i.clone();
+                }
+                let _ = tx.send(Out::Text(envelope("error", p)));
+            }
+        }
+    }
+
+    core.with(|w| {
+        // a remote that dropped while it held the mic open must not leave the host talking
+        if let Some(r) = w.remotes.remove(&conn) {
+            if r.mic_on {
+                w.send_to_device(&device_id, "remote.control", json!({ "micLive": false }));
+            }
+        }
+        w.remotes_changed(&device_id);
+    });
+    drop(tx);
+    let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
+}
+
+fn constant_eq(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }

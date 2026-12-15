@@ -139,14 +139,16 @@ class RoomController(
         if (room.state != Room.State.DISCONNECTED) runCatching { room.disconnect() }
         try {
             room.connect(baseUrl, token, ConnectOptions(autoSubscribe = true))
+            room.localParticipant.setTrackSubscriptionPermissions(false, emptyList())
+            publishMutedMic()
+            _conn.value = Conn.CONNECTED
+            lastAllowed = null
+            lastRouting?.let { apply(it) }
         } catch (e: Throwable) {
-            _conn.value = Conn.DISCONNECTED
+            // A failed publish must not strand the retry loop in CONNECTED with no mic.
+            disconnect()
             throw e
         }
-        _conn.value = Conn.CONNECTED
-        lastAllowed = null
-        lastRouting?.let { apply(it) } ?: room.localParticipant.setTrackSubscriptionPermissions(false, emptyList())
-        publishMutedMic()
     }
 
     private suspend fun publishMutedMic() {
@@ -156,12 +158,16 @@ class RoomController(
         val track = lp.createAudioTrack(name = MIC_TRACK_NAME, options = micOptions(ns))
         micNoiseSuppression = ns
         track.enabled = micLive
-        lp.publishAudioTrack(
+        val published = lp.publishAudioTrack(
             track,
             AudioTrackPublishOptions(
                 name = MIC_TRACK_NAME, audioBitrate = 48_000, dtx = true, red = true, source = Track.Source.MICROPHONE,
             ),
         )
+        if (!published) {
+            track.dispose()
+            error("Microphone publication failed")
+        }
         setMicLive(micLive)
     }
 
@@ -170,7 +176,17 @@ class RoomController(
         val lp = room.localParticipant
         lp.getTrackPublication(Track.Source.MICROPHONE)?.track?.let { lp.unpublishTrack(it) }
         micNoiseSuppression = null
-        runCatching { publishMutedMic() }.onFailure { Log.w(TAG, "mic republish failed: ${it.message}") }
+        recoverMic()
+    }
+
+    private suspend fun recoverMic() {
+        try {
+            publishMutedMic()
+            setMicLive(micLive)
+        } catch (e: Exception) {
+            Log.w(TAG, "mic republish failed: ${e.message}")
+            if (_conn.value == Conn.CONNECTED) disconnect()
+        }
     }
 
     /** PTT / latch: toggles mute on the published track. Never unpublishes. */
@@ -238,6 +254,7 @@ class RoomController(
                 _conn.value = Conn.CONNECTED
                 lastAllowed = null
                 lastRouting?.let { apply(it) }
+                scope.launch { recoverMic() }
                 onEvent(Event.Reconnected)
             }
             is RoomEvent.Disconnected -> {

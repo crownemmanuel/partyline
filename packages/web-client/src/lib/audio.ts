@@ -2,6 +2,7 @@
 // livekit-client; a Rust-SDK engine driven by Tauri commands could implement the same shape.
 import {
   ConnectionState,
+  DisconnectReason,
   LocalAudioTrack,
   ParticipantEvent,
   RemoteAudioTrack,
@@ -13,6 +14,9 @@ import {
   type RemoteTrack,
 } from "livekit-client";
 import { NOISE_SAMPLE_RATE, VoiceIsolation, voiceIsolationSupported } from "./noise";
+import type { Prefs } from "./identity";
+import * as api from "./api";
+import * as id from "./identity";
 
 export type RtcState = "disconnected" | "connecting" | "connected" | "reconnecting";
 /** off · loading the model · DeepFilterNet active · browser's built-in suppression only */
@@ -25,7 +29,7 @@ export interface AudioEngineEvents {
   /** a remote participant's track (un)subscribed, so playback must be re-applied */
   tracksChanged(): void;
   playbackBlocked(blocked: boolean): void;
-  micError(message: string): void;
+  micError(message: string | null): void;
   noiseState(state: NoiseState, detail?: string): void;
 }
 
@@ -40,6 +44,7 @@ export interface AudioEngine {
   setInputDevice(id: string): Promise<void>;
   setOutputDevice(id: string): Promise<void>;
   setNoiseFilter(on: boolean): Promise<void>;
+  setIsolationStrength(strength: Prefs["isolationStrength"]): void;
   rttMs(): number | null;
   /** inbound RTP packets per remote identity (acceptance test: 0 for routed-away groups) */
   inboundPackets(): Promise<Record<string, number>>;
@@ -61,7 +66,28 @@ export class LiveKitEngine implements AudioEngine {
   private sink = document.createElement("div");
   private noiseCtx: AudioContext | null = null;
   private noiseWanted: boolean;
+  private isolation = new VoiceIsolation();
   private noiseBusy: Promise<void> = Promise.resolve();
+  /** the element playing each subscribed track (livekit may detach before TrackUnsubscribed) */
+  private els = new Map<RemoteTrack, HTMLMediaElement>();
+  private url = "";
+  private token = "";
+  /** disconnect() was called: an unexpected Disconnected after this is not healed */
+  private closing = false;
+  private healTimer = 0;
+  private healAttempt = 0;
+  private healing = false;
+  /** a first connect that fails is retried by the session with a new engine, not healed here */
+  private everConnected = false;
+  private lifecycle = new AbortController();
+  private lastPermissions: string | null = null;
+  private micTimer = 0;
+  private generation = 0;
+  private wake = () => {
+    if (document.visibilityState !== "visible") return;
+    void this.noiseCtx?.resume().catch(() => {});
+    void this.healNow();
+  };
 
   constructor(private ev: AudioEngineEvents, private inputDeviceId: string | null, outputDeviceId: string | null, noiseFilter = true) {
     this.noiseWanted = noiseFilter;
@@ -74,7 +100,7 @@ export class LiveKitEngine implements AudioEngine {
       disconnectOnPageLeave: true,
       audioCaptureDefaults: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
       audioOutput: outputDeviceId ? { deviceId: outputDeviceId } : undefined,
-      publishDefaults: { dtx: true, red: true, audioPreset: { maxBitrate: 32_000 }, forceStereo: false, stopMicTrackOnMute: false },
+      publishDefaults: { dtx: true, red: true, audioPreset: { maxBitrate: 48_000 }, forceStereo: false, stopMicTrackOnMute: false },
       reconnectPolicy: { nextRetryDelayInMs: (ctx) => [500, 1000, 2000, 4000, 8000, 15000][Math.min(ctx.retryCount, 5)] },
     });
     const r = this.room;
@@ -92,21 +118,38 @@ export class LiveKitEngine implements AudioEngine {
       if (track.kind !== Track.Kind.Audio) return;
       const el = track.attach();
       el.dataset.identity = p.identity;
+      this.els.get(track)?.remove();
+      this.els.set(track, el);
       this.sink.appendChild(el);
       this.apply(p.identity);
       this.ev.tracksChanged();
     });
     r.on(RoomEvent.TrackUnsubscribed, (track: RemoteTrack) => {
+      // by now livekit has usually detached the element itself, so detach() returns nothing:
+      // remove the one we added, or every resubscribe leaves a dead <audio> behind
       track.detach().forEach((el) => el.remove());
+      this.els.get(track)?.remove();
+      this.els.delete(track);
       this.ev.tracksChanged();
     });
+    // RELIABILITY.md R2: the room is gone for good (Chrome froze the page, pagehide, gave up
+    // reconnecting, unrecoverable state). Nothing else ever reconnects it, so do it here.
+    r.on(RoomEvent.Disconnected, (reason?: DisconnectReason) => this.onDisconnected(reason));
+    const options = { signal: this.lifecycle.signal };
+    document.addEventListener("visibilitychange", this.wake, options);
+    for (const name of ["pageshow", "resume", "online"]) window.addEventListener(name, this.wake, options);
     r.on(RoomEvent.ParticipantConnected, () => this.ev.tracksChanged());
     r.on(RoomEvent.ParticipantDisconnected, () => this.ev.tracksChanged());
     r.on(RoomEvent.ActiveSpeakersChanged, (sp) => this.ev.activeSpeakers(sp.filter((p) => p.identity !== r.localParticipant.identity).map((p) => p.identity)));
     r.on(RoomEvent.AudioPlaybackStatusChanged, () => this.ev.playbackBlocked(!r.canPlaybackAudio));
     r.on(RoomEvent.MediaDevicesError, (e) => this.ev.micError(e.message));
     r.localParticipant.on(ParticipantEvent.IsSpeakingChanged, (s) => this.ev.localSpeaking(s));
-    r.on(RoomEvent.Reconnected, () => this.reapplyLocal());
+    r.on(RoomEvent.Reconnected, () => {
+      this.lastPermissions = null;
+      this.reapplyLocal();
+      this.ev.tracksChanged();
+      if (!this.mic) this.retryMic();
+    });
     r.on(RoomEvent.TrackMuted, (pub, p) => {
       // server-side admin mute (MuteTrack) arrives as a mute of our own track
       if (p === r.localParticipant && pub.source === Track.Source.Microphone && this.micLive) this.micLive = false;
@@ -114,44 +157,124 @@ export class LiveKitEngine implements AudioEngine {
   }
 
   async connect(url: string, token: string) {
+    this.url = url;
+    this.token = token;
+    if (this.closing) return;
     await this.room.connect(resolveLivekitUrl(url), token, { autoSubscribe: true });
+    if (this.closing) return;
+    this.everConnected = true;
+    this.healAttempt = 0;
+    this.lastPermissions = null;
+    this.reapplyLocal();
+    await this.publishMic();
+    if (this.closing) return;
+    this.ev.playbackBlocked(!this.room.canPlaybackAudio);
+    this.ev.tracksChanged();
+  }
+
+  private retryMic() {
+    clearTimeout(this.micTimer);
+    this.micTimer = window.setTimeout(() => void this.publishMic(), 2500);
+  }
+
+  private async publishMic() {
+    if (this.closing || this.mic || this.room.state !== ConnectionState.Connected) return;
+    const generation = ++this.generation;
+    let mic: LocalAudioTrack | undefined;
     try {
-      this.mic = await createLocalAudioTrack({
+      mic = await createLocalAudioTrack({
         echoCancellation: true,
         noiseSuppression: true,
         autoGainControl: true,
         channelCount: 1,
         deviceId: this.inputDeviceId ?? undefined,
       });
-      await this.room.localParticipant.publishTrack(this.mic, {
-        source: Track.Source.Microphone,
-        name: "mic",
-        dtx: true,
-        red: true,
-        audioPreset: { maxBitrate: 32_000 },
-        stopMicTrackOnMute: false,
-      });
-      if (!this.micLive) await this.mic.mute();
+      // Never publish the initial live capture to the SDK's default audience.
+      await mic.mute();
+      if (generation !== this.generation) return mic.stop();
+      await this.room.localParticipant.publishTrack(mic, { source: Track.Source.Microphone, name: "mic" });
+      if (generation !== this.generation) return mic.stop();
+      this.mic = mic;
+      this.ev.micError(null);
+      await this.setMicLive(this.micLive);
+      void this.setNoiseFilter(this.noiseWanted);
     } catch (e: any) {
+      if (mic && this.mic !== mic) mic.stop();
+      if (generation !== this.generation) return;
       this.ev.micError(e?.message ?? String(e));
+      if (!this.mic && e?.name !== "NotAllowedError") this.retryMic();
     }
-    // don't hold up joining on the model download
-    void this.setNoiseFilter(this.noiseWanted);
-    this.reapplyLocal();
-    this.ev.playbackBlocked(!this.room.canPlaybackAudio);
-    this.ev.tracksChanged();
   }
 
   private reapplyLocal() {
-    if (this.allowed) this.setAllowedListeners(this.allowed);
+    this.setAllowedListeners(this.allowed ?? []);
   }
 
   async disconnect() {
+    this.closing = true;
+    this.lifecycle.abort();
+    this.generation++;
+    clearTimeout(this.micTimer);
+    clearTimeout(this.healTimer);
     await this.room.disconnect();
     this.mic = null;
     void this.noiseCtx?.close().catch(() => {});
     this.noiseCtx = null;
+    this.sink.remove();
+    this.els.clear();
+  }
+
+  private onDisconnected(reason?: DisconnectReason) {
+    this.generation++;
+    clearTimeout(this.micTimer);
+    this.mic = null; // stopLocalTrackOnUnpublish: the old track is stopped; connect() makes a new one
     this.sink.innerHTML = "";
+    this.els.clear();
+    if (this.closing || !this.everConnected) return;
+    // another tab/device took this identity, or the admin removed us: reconnecting would fight it
+    if (reason === DisconnectReason.DUPLICATE_IDENTITY || reason === DisconnectReason.PARTICIPANT_REMOVED) {
+      this.closing = true;
+      this.lifecycle.abort();
+      return;
+    }
+    this.scheduleHeal();
+  }
+
+  private scheduleHeal() {
+    clearTimeout(this.healTimer);
+    const delay = [500, 1000, 2000, 4000, 8000, 15000][Math.min(this.healAttempt, 5)];
+    this.healTimer = window.setTimeout(() => this.healNow(), delay);
+  }
+
+  /** Reconnect a room that ended without us asking (no-op while connected or after disconnect()). */
+  private async healNow() {
+    if (this.closing || !this.everConnected || this.healing || !this.url || this.room.state !== ConnectionState.Disconnected) return;
+    this.healing = true;
+    clearTimeout(this.healTimer);
+    try {
+      const token = await this.freshToken();
+      if (token === null) return await this.disconnect();
+      if (this.closing) return;
+      await this.connect(this.url, token);
+    } catch {
+      this.healAttempt++;
+      if (!this.closing && this.room.state === ConnectionState.Disconnected) this.scheduleHeal();
+    } finally {
+      this.healing = false;
+    }
+  }
+
+  /** A LiveKit token for a reconnect: a fresh one from /api/session, else the last one we had. */
+  private async freshToken(): Promise<string | null> {
+    try {
+      const info = await api.getInfo();
+      const deviceToken = id.tokenFor(info.serverId);
+      if (deviceToken) return (await api.session(deviceToken)).livekitToken;
+    } catch (e) {
+      // removed by the admin: the control socket ends the session; don't rejoin the room
+      if (e instanceof api.ApiError && (e.code === "revoked" || e.code === "invalid_token")) return null;
+    }
+    return ((this.room as any).engine?.token as string | undefined) ?? this.token;
   }
 
   async setMicLive(live: boolean) {
@@ -165,13 +288,19 @@ export class LiveKitEngine implements AudioEngine {
   setAllowedListeners(identities: string[]) {
     this.allowed = identities;
     if (this.room.state !== ConnectionState.Connected) return;
+    // A 15-person room sees many status echoes per second. Send only actual route changes.
+    const key = JSON.stringify(identities);
+    if (key === this.lastPermissions) return;
     this.room.localParticipant.setTrackSubscriptionPermissions(
       false,
       identities.map((participantIdentity) => ({ participantIdentity, allowAll: true })),
     );
+    this.lastPermissions = key;
   }
 
   setPlayback(identity: string, enabled: boolean, volume: number) {
+    const previous = this.play.get(identity);
+    if (previous?.enabled === enabled && previous.volume === volume) return;
     this.play.set(identity, { enabled, volume });
     this.apply(identity);
   }
@@ -184,6 +313,9 @@ export class LiveKitEngine implements AudioEngine {
       const t = pub.track as RemoteAudioTrack | undefined;
       // volume gating is instant (no renegotiation), so the first syllable is never clipped
       t?.setVolume(want.enabled ? want.volume : 0);
+      const element = t && this.els.get(t);
+      // iOS Safari ignores programmatic volume changes. Enforce mutes on the element too.
+      if (element) element.muted = !want.enabled || want.volume === 0;
     }
   }
 
@@ -202,6 +334,10 @@ export class LiveKitEngine implements AudioEngine {
   }
   async setOutputDevice(id: string) {
     await this.room.switchActiveDevice("audiooutput", id);
+  }
+
+  setIsolationStrength(strength: Prefs["isolationStrength"]) {
+    this.isolation.setStrength(strength);
   }
 
   /** Voice isolation on/off. Serialised so rapid taps can't interleave processor swaps. */
@@ -234,7 +370,7 @@ export class LiveKitEngine implements AudioEngine {
       mic.setAudioContext(this.noiseCtx);
       // DeepFilterNet replaces the browser's suppressor; running both smears speech
       await this.browserSuppression(mic, false);
-      await mic.setProcessor(new VoiceIsolation());
+      await mic.setProcessor(this.isolation);
       if (!this.noiseWanted) return this.applyNoise(); // switched off while the model loaded
       this.ev.noiseState("on");
     } catch (e: any) {

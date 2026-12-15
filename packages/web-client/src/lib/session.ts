@@ -1,15 +1,26 @@
 // Session controller + store: control WS → roster → routing → audio engine (PROTOCOL §6).
 import { create } from "zustand";
-import type { Device, Group, Message, ServerInfo, ServerMessage, Settings, TalkMode, TargetRef, AdminNoticeKind } from "@partyline/protocol";
+import type { Device, Group, Message, RemoteControlPayload, RemoteMix, ServerInfo, ServerMessage, Settings, StateSetPayload, TalkMode, TargetRef, AdminNoticeKind } from "@partyline/protocol";
 import * as api from "./api";
 import { Control, type ControlStatus } from "./control";
 import { LiveKitEngine, type AudioEngine, type NoiseState, type RtcState } from "./audio";
-import { allowedListeners, playback, producerTarget, talkableGroups } from "./routing";
+import { allowedListeners, listenableGroups, playback, producerTarget, talkableGroups } from "./routing";
 import * as id from "./identity";
 import { beep, vibrate, notify, speak } from "./alerts";
 import { setHeadsetControl, updateHeadsetState } from "./headset";
 
-export type Phase = "boot" | "join" | "live" | "kicked";
+export type Phase = "boot" | "join" | "live" | "kicked" | "remote-invalid";
+
+/**
+ * Remote control (PROTOCOL §3.6): `/#remote=<token>` opens the producer console as a pure
+ * controller for the host's own device. No mic, no audio: every talk/listen change is relayed
+ * to the host app, whose mic and speakers it drives.
+ */
+export const remoteToken: string | null = (() => {
+  const m = /^#remote=([A-Za-z0-9_-]{20,})/.exec(location.hash);
+  return m ? m[1] : null;
+})();
+export const isRemote = () => remoteToken !== null;
 
 export interface Toast {
   id: number;
@@ -48,6 +59,10 @@ export interface State {
   toasts: Toast[];
   signalFlash: number;
   replyHeld: boolean;
+  /** host side: remote controls connected to this device */
+  remotes: number;
+  /** host side: my remote-control link token (after asking for it) */
+  remoteLink: string | null;
 }
 
 export const useStore = create<State>(() => ({
@@ -79,6 +94,8 @@ export const useStore = create<State>(() => ({
   toasts: [],
   signalFlash: 0,
   replyHeld: false,
+  remotes: 0,
+  remoteLink: null,
 }));
 
 const set = useStore.setState;
@@ -110,6 +127,7 @@ export function connection() {
 
 /** Boot: §6.1 — known token → session, else join screen. */
 export async function boot() {
+  if (remoteToken) return startRemote(remoteToken);
   let info;
   try {
     info = await api.getInfo();
@@ -159,15 +177,49 @@ function start(t: string, lkToken: string, lkUrl: string) {
   livekitToken = lkToken;
   livekitUrl = lkUrl;
   set({ phase: "live", meId: id.deviceId() });
+  connectControl({ deviceToken: t });
+  watchEnvironment();
+}
+
+/** Remote control: no join, no LiveKit; the server's welcome says which device we drive. */
+function startRemote(token: string) {
+  set({ phase: "boot" });
+  connectControl({ remoteToken: token });
+  requestWakeLock(); // keep the iPad awake while it is the producer's panel
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState !== "visible") return;
+    control?.kick();
+    requestWakeLock();
+  });
+  window.addEventListener("online", () => control?.kick());
+  // never leave the host's mic open behind a closed tab (the server also releases it if we drop)
+  window.addEventListener("pagehide", () => {
+    if (selectMe(get())?.live.micLive) control?.send("remote.control", { micLive: false });
+  });
+}
+
+function connectControl(auth: { deviceToken?: string; remoteToken?: string }) {
   control?.stop();
-  control = new Control(t, {
+  control = new Control(auth, {
     onMessage,
     onStatus: (ws, detail) => {
+      if (ws !== "open" && get().ws === "open" && !wsDownSince) {
+        wsDownSince = Date.now();
+        // A remote may have lost its release message while our socket was down.
+        if (remoteMic) setMicLive(false);
+      }
       set({ ws, wsDetail: detail ?? "" });
       if (ws === "reconnecting") beep("reconnect");
     },
     onFatal: (code) => {
-      if (code === "kicked") {
+      if (remoteToken) {
+        control = null;
+        set({ phase: "remote-invalid", devices: {} });
+      } else if (code === "replaced") {
+        leave(false);
+        set({ phase: "join" });
+        toast("This device connected in another tab.", "info", 8000);
+      } else if (code === "kicked") {
         leave(true);
         set({ phase: "kicked" });
       } else {
@@ -178,19 +230,32 @@ function start(t: string, lkToken: string, lkUrl: string) {
     },
   });
   control.start();
-  watchEnvironment();
 }
 
 export async function leave(forget = false) {
   control?.stop();
   control = null;
-  await engine?.disconnect().catch(() => {});
+  const old = engine;
   engine = null;
+  livekitToken = null;
+  wsDownSince = 0;
+  remoteMic = false;
+  pending.clear();
+  savedTargets = null;
+  clearTimeout(statusTimer);
+  clearTimeout(mixTimer);
+  setHeadsetControl(false, toggleMicFromHeadset);
   rtcConnecting = false;
   wakeLock?.release?.().catch?.(() => {});
   wakeLock = null;
   if (forget && get().serverId) id.forgetToken(get().serverId!);
-  set({ rtc: "disconnected", devices: {}, messages: [], unread: 0, incoming: [], msgOpen: false, replyTo: null });
+  set({ rtc: "disconnected", replyHeld: false, remotes: 0, remoteLink: null, activeSpeakers: [], micError: null, devices: {}, messages: [], unread: 0, incoming: [], msgOpen: false, replyTo: null });
+  await old?.disconnect().catch(() => {});
+}
+
+function sameAssignment(a: Device, b: Device) {
+  return a.id === b.id && a.groupId === b.groupId && a.isAdmin === b.isAdmin &&
+    a.canTalkGroupIds.length === b.canTalkGroupIds.length && a.canTalkGroupIds.every((g) => b.canTalkGroupIds.includes(g));
 }
 
 function onMessage(m: ServerMessage) {
@@ -203,13 +268,52 @@ function onMessage(m: ServerMessage) {
       devices[p.me.id] = { ...p.me, ...(devices[p.me.id] ?? {}) };
       const prevMe = selectMe(get());
       set({ meId: p.me.id, devices, groups: p.groups, server: p.server, settings: p.settings, messages: p.messages });
-      // restore local intent after a reconnect: talk mode, and mic off (never come back live)
+      if (p.remote) {
+        // a remote mirrors the host's state; it must not reset the host's mic or join audio
+        set({ phase: "live" });
+        return;
+      }
+      // The server starts my live state blank on every (re)connect: re-assert my own (RELIABILITY R3).
+      // A short blip keeps the mic and where it goes, so a latched producer isn't silently cut off;
+      // after a long outage the mic comes back off. Targets/listen groups changed while offline are
+      // resent, limited to what the server allows me now so one stale group can't reject it all.
+      const downFor = wsDownSince ? Date.now() - wsDownSince : Infinity;
+      wsDownSince = 0;
       const restoredMode = id.savedTalkMode();
       const me = devices[p.me.id];
-      const patch: Record<string, unknown> = { micLive: false, speakerMuted: prevMe?.live.speakerMuted ?? me.live.speakerMuted };
+      const restore = prevMe && sameAssignment(prevMe, me);
+      const patch: StateSetPayload = {
+        micLive: false,
+        speakerMuted: prevMe?.live.speakerMuted ?? me.live.speakerMuted,
+      };
       if (restoredMode && !me.forcedTalkMode && restoredMode !== me.live.talkMode) patch.talkMode = restoredMode;
+      if (restore) {
+        const groupIds = p.groups.map((g) => g.id);
+        const talkable = new Set(talkableGroups(me, groupIds));
+        const targets = prevMe.live.talkTargets.filter((t) =>
+          t.startsWith("g:") ? talkable.has(t.slice(2)) : t.startsWith("d:") ? !!devices[t.slice(2)] && (me.isAdmin || devices[t.slice(2)].isAdmin || talkable.has(devices[t.slice(2)].groupId)) : false,
+        );
+        if (targets.length === prevMe.live.talkTargets.length) {
+          patch.talkTargets = targets;
+          patch.micLive = targets.length > 0 && prevMe.live.micLive && !me.adminMuted && downFor < 5000 &&
+            !(me.forcedTalkMode === "ptt" && prevMe.forcedTalkMode !== "ptt");
+        }
+        const listenable = new Set(listenableGroups(me, groupIds));
+        const listen = prevMe.listenGroupIds.filter((g) => listenable.has(g));
+        if (pending.has("listenGroupIds")) patch.listenGroupIds = listen;
+      }
+      pending.clear();
+      if (!patch.micLive) {
+        engine?.setMicLive(false);
+        if (get().replyHeld) {
+          set({ replyHeld: false });
+          savedTargets = null;
+        }
+      }
       stateSet(patch);
-      engine?.setMicLive(false);
+      lastSent = "";
+      sendStatus(true);
+      if (patch.micLive) toast("Line reconnected. Your mic stayed on.", "info", 3000);
       ensureRtc();
       reroute();
       return;
@@ -221,11 +325,20 @@ function onMessage(m: ServerMessage) {
       if (d.id === meId && prev) {
         // keep my optimistic local mic/targets; the server echo can lag a held PTT
         const merged = { ...d, live: { ...d.live } };
-        if (d.adminMuted) merged.live.micLive = false;
-        else if (pendingLocal > 0) merged.live.micLive = prev.live.micLive;
-        if (get().replyHeld) merged.live.talkTargets = prev.live.talkTargets;
+        const reassigned = !sameAssignment(prev, d);
+        const stop = d.adminMuted || reassigned || (d.forcedTalkMode === "ptt" && prev.forcedTalkMode !== "ptt");
+        if (reassigned) pending.clear();
+        if (stop) {
+          merged.live.micLive = false;
+          if (get().replyHeld) set({ replyHeld: false });
+          engine?.setMicLive(false);
+          remoteMic = false;
+        } else if (pending.has("micLive")) merged.live.micLive = prev.live.micLive;
+        if (get().replyHeld || pending.has("talkTargets")) merged.live.talkTargets = prev.live.talkTargets;
+        if (pending.has("listenGroupIds")) merged.listenGroupIds = prev.listenGroupIds;
+        if (pending.has("speakerMuted")) merged.live.speakerMuted = prev.live.speakerMuted;
         set((s) => ({ devices: { ...s.devices, [d.id]: merged } }));
-        if (d.adminMuted && prev.live.micLive) engine?.setMicLive(false);
+        if (stop && d.live.micLive && !remoteToken) stateSet({ micLive: false });
       } else {
         set((s) => ({ devices: { ...s.devices, [d.id]: d } }));
       }
@@ -287,6 +400,22 @@ function onMessage(m: ServerMessage) {
     case "token.refreshed":
       livekitToken = m.payload.livekitToken;
       return;
+    case "remote.control":
+      applyRemoteControl(m.payload);
+      return;
+    case "remote.mix":
+      if (remoteToken) set({ ...m.payload });
+      return;
+    case "remote.link":
+      set({ remoteLink: m.payload.token, remotes: m.payload.count });
+      return;
+    case "remote.attached": {
+      const before = get().remotes;
+      set({ remotes: m.payload.count });
+      pushMix();
+      if (m.payload.count > before) toast("A remote control connected", "info", 3000);
+      return;
+    }
     case "admin.notice":
       toast(m.payload.text, m.payload.kind, 6000);
       notify("PartyLine", m.payload.text);
@@ -307,12 +436,13 @@ function onMessage(m: ServerMessage) {
 }
 
 async function ensureRtc() {
-  if (engine || rtcConnecting || !livekitToken) return;
+  if (engine || rtcConnecting || !livekitToken || get().phase !== "live" || remoteToken) return;
   rtcConnecting = true;
   const p = id.prefs();
   const e = new LiveKitEngine(
     {
       state: (rtc) => {
+        if (engine !== e) return;
         set({ rtc });
         sendStatus(true);
       },
@@ -324,8 +454,9 @@ async function ensureRtc() {
       tracksChanged: () => applyPlayback(),
       playbackBlocked: (b) => set({ playbackBlocked: b }),
       micError: (msg) => {
+        if (engine !== e) return;
         set({ micError: msg });
-        toast(`Microphone: ${msg}`, "error", 8000);
+        if (msg) toast(`Microphone: ${msg}`, "error", 8000);
       },
       noiseState: (noise, detail) => {
         if (detail && detail !== get().noiseDetail) toast(detail, "info", 6000);
@@ -336,19 +467,27 @@ async function ensureRtc() {
     p.outputDeviceId,
     p.noiseFilter,
   );
+  if (isTauri()) e.setIsolationStrength(p.isolationStrength);
   engine = e;
+  reroute();
+  void e.setMicLive(selectMe(get())?.live.micLive ?? false);
   try {
     await e.connect(livekitUrl, livekitToken);
+    if (e !== engine) return;
     reroute();
     requestWakeLock();
     setHeadsetControl(id.prefs().headsetButton, toggleMicFromHeadset);
     refreshHeadsetCard(true);
   } catch (err: any) {
+    if (e !== engine) return;
     toast(`Audio connection failed: ${err?.message ?? err}`, "error", 6000);
+    // a half-connected room must not keep our identity and fight the next engine (RELIABILITY R3)
+    await e.disconnect().catch(() => {});
+    if (e !== engine) return;
     engine = null;
     setTimeout(ensureRtc, 3000);
   } finally {
-    rtcConnecting = false;
+    if (!engine || engine === e) rtcConnecting = false;
   }
 }
 
@@ -373,11 +512,14 @@ function applyPlayback() {
 
 // ------------------------------------------------------------------ actions
 
-/** number of local state changes not yet echoed by the server */
-let pendingLocal = 0;
+// An older ack or roster echo must not undo a newer button press on the same field.
+const pending = new Map<keyof StateSetPayload, StateSetPayload>();
+let remoteMic = false;
+/** when the control socket last dropped (0 = up); a short blip keeps the mic as it was */
+let wsDownSince = 0;
 
 /** Optimistic local update + state.set (PROTOCOL §6.3: do not wait for the ack). */
-function stateSet(patch: Partial<Device["live"]> & { listenGroupIds?: string[] }) {
+function stateSet(patch: StateSetPayload) {
   const s = get();
   const me = selectMe(s);
   if (!me) return;
@@ -385,15 +527,29 @@ function stateSet(patch: Partial<Device["live"]> & { listenGroupIds?: string[] }
   const next: Device = { ...me, ...(listenGroupIds ? { listenGroupIds } : {}), live: { ...me.live, ...livePatch } };
   set({ devices: { ...s.devices, [me.id]: next } });
   reroute();
-  pendingLocal++;
-  control
-    ?.send("state.set", patch as any, true)
-    .catch((e) => {
-      if (e.code !== "offline") toast(e.message, "error");
-    })
-    .finally(() => {
-      pendingLocal = Math.max(0, pendingLocal - 1);
-    });
+  const keys = Object.keys(patch) as (keyof StateSetPayload)[];
+  for (const k of keys) pending.set(k, patch);
+  const clear = () => {
+    for (const k of keys) if (pending.get(k) === patch) pending.delete(k);
+  };
+  const ws = control;
+  ws?.send("state.set", patch, true).then(clear, (e) => {
+    if (control !== ws) return;
+    if (e.code === "timeout" || (e.code === "offline" && !remoteToken)) {
+      // Preserve the latest local state until welcome. Force a resync if an ack was lost.
+      if (e.code === "timeout") ws.reconnect();
+      if (selectMe(get())?.live.micLive && !remoteToken) toast("Control link down. Your mic is still on.", "error", 3000);
+      return;
+    }
+    const rejectedRoute = pending.get("talkTargets") === patch;
+    clear();
+    if (rejectedRoute && !remoteToken) setMicLive(false);
+    if (remoteToken && e.code === "offline") {
+      const current = selectMe(get());
+      if (current) set((s) => ({ devices: { ...s.devices, [current.id]: { ...current, live: { ...current.live, micLive: false } } } }));
+    }
+    toast(e.message, "error");
+  });
 }
 
 export function setMicLive(live: boolean) {
@@ -404,6 +560,7 @@ export function setMicLive(live: boolean) {
     return;
   }
   if (me.live.micLive === live) return;
+  remoteMic = false;
   engine?.setMicLive(live);
   stateSet({ micLive: live });
   vibrate(live ? 25 : 15);
@@ -448,12 +605,15 @@ useStore.subscribe(() => refreshHeadsetCard());
 export function setTalkTargets(targets: TargetRef[], micLive?: boolean) {
   const me = selectMe(get());
   if (!me) return;
-  const patch: Partial<Device["live"]> = { talkTargets: targets };
+  const patch: StateSetPayload = { talkTargets: targets };
   if (micLive !== undefined && !(micLive && me.adminMuted)) {
     patch.micLive = micLive;
-    engine?.setMicLive(micLive);
+    remoteMic = false;
+    if (!micLive) engine?.setMicLive(false);
   }
+  // Update publisher permissions before opening the mic to a different audience.
   stateSet(patch);
+  if (patch.micLive) engine?.setMicLive(true);
 }
 
 export function setSpeakerMuted(muted: boolean) {
@@ -500,19 +660,64 @@ export const send = <T extends Parameters<Control["send"]>[0]>(type: T, payload:
 
 export function setLocalMute(deviceId: string, muted: boolean) {
   set((s) => ({ localMute: { ...s.localMute, [deviceId]: muted } }));
-  applyPlayback();
+  mixChanged();
 }
 export function setLocalVolume(deviceId: string, v: number) {
   set((s) => ({ localVolume: { ...s.localVolume, [deviceId]: v } }));
-  applyPlayback();
+  mixChanged();
 }
 export function setGroupVolume(groupId: string, v: number) {
   set((s) => ({ groupVolume: { ...s.groupVolume, [groupId]: v } }));
-  applyPlayback();
+  mixChanged();
 }
 export function toggleSolo(deviceId: string) {
   set((s) => ({ solo: s.solo.includes(deviceId) ? s.solo.filter((x) => x !== deviceId) : [...s.solo, deviceId] }));
+  mixChanged();
+}
+
+// ------------------------------------------------------------------ remote control (§3.6)
+
+function currentMix(): RemoteMix {
+  const { solo, localMute, localVolume, groupVolume } = get();
+  return { solo, localMute, localVolume, groupVolume };
+}
+/** The listening mix lives on the host (it plays the audio); a remote edits it there. */
+function mixChanged() {
+  if (remoteToken) {
+    control?.send("remote.control", { mix: currentMix() });
+    return;
+  }
   applyPlayback();
+  pushMix();
+}
+let mixTimer = 0;
+function pushMix() {
+  if (remoteToken || !get().remotes) return;
+  clearTimeout(mixTimer);
+  mixTimer = window.setTimeout(() => control?.send("remote.mix", currentMix()), 80);
+}
+
+/** Host side: a remote control asked this device to change what it says and hears. */
+function applyRemoteControl(c: RemoteControlPayload) {
+  if (remoteToken) return;
+  const me = selectMe(get());
+  if (!me) return;
+  if (c.mix) {
+    set({ ...c.mix });
+    applyPlayback();
+    pushMix();
+  }
+  if (c.talkMode && c.talkMode !== me.live.talkMode) setTalkMode(c.talkMode);
+  if (c.listenGroupIds) setListenGroups(c.listenGroupIds);
+  if (c.speakerMuted !== undefined && c.speakerMuted !== me.live.speakerMuted) setSpeakerMuted(c.speakerMuted);
+  if (c.talkTargets) setTalkTargets(c.talkTargets, c.micLive);
+  else if (c.micLive !== undefined) setMicLive(c.micLive);
+  if (c.micLive !== undefined) remoteMic = c.micLive;
+}
+
+/** Host side: fetch (or replace) this device's remote-control link. */
+export function requestRemoteLink(rotate = false) {
+  return send("admin.remote.link", rotate ? { rotate: true } : {});
 }
 export function markRead() {
   set({ unread: 0 });
@@ -559,6 +764,10 @@ export function setNoiseFilter(on: boolean) {
   set({ noise: on ? "loading" : "off", noiseDetail: null });
   void engine?.setNoiseFilter(on);
 }
+export function setIsolationStrength(strength: id.Prefs["isolationStrength"]) {
+  id.savePrefs({ isolationStrength: strength });
+  engine?.setIsolationStrength(strength);
+}
 export async function switchDevice(kind: "audioinput" | "audiooutput", deviceId: string) {
   id.savePrefs(kind === "audioinput" ? { inputDeviceId: deviceId } : { outputDeviceId: deviceId });
   if (kind === "audioinput") await engine?.setInputDevice(deviceId);
@@ -587,7 +796,10 @@ function sendStatus(immediate = false) {
     ...(engine?.rttMs() != null ? { rttMs: engine!.rttMs()! } : {}),
   };
   const key = JSON.stringify(payload);
-  if (key === lastSent) return;
+  if (key === lastSent) {
+    clearTimeout(statusTimer);
+    return;
+  }
   const wait = immediate ? 0 : Math.max(0, 2000 - (Date.now() - lastStatus));
   clearTimeout(statusTimer);
   statusTimer = window.setTimeout(() => {

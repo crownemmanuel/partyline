@@ -2,6 +2,7 @@
 // processor. Runs fully offline; the ~34 MB wasm is served by the host and only fetched the
 // first time the filter is switched on (then cached immutably by the browser).
 import type { AudioProcessorOptions, Track, TrackProcessor } from "livekit-client";
+import type { Prefs } from "./identity";
 import workletSrc from "@lofcz/deepfilternet-web/worklet?raw";
 import wasmUrl from "@lofcz/deepfilternet-web/df_bg.wasm?url";
 
@@ -52,6 +53,13 @@ export class VoiceIsolation implements TrackProcessor<Track.Kind.Audio, AudioPro
   name = "voice-isolation-dfn3";
   processedTrack?: MediaStreamTrack;
   private nodes: AudioNode[] = [];
+  private worklet?: AudioWorkletNode;
+  private attenuationLimit = 100;
+
+  setStrength(strength: Prefs["isolationStrength"]) {
+    this.attenuationLimit = strength === "gentle" ? 18 : 100;
+    this.worklet?.port.postMessage({ type: "setAttenuationLimit", value: this.attenuationLimit });
+  }
 
   init = (opts: AudioProcessorOptions) => this.build(opts);
   restart = async (opts: AudioProcessorOptions) => {
@@ -64,20 +72,23 @@ export class VoiceIsolation implements TrackProcessor<Track.Kind.Audio, AudioPro
     if (!ctx) throw new Error("no audio context");
     const module = await prepare(ctx);
     const source = ctx.createMediaStreamSource(new MediaStream([track]));
-    // full strength: no attenuation cap, so steady noise (fans, crowd, generators) goes to silence
     const node = new AudioWorkletNode(ctx, PROCESSOR, {
       numberOfInputs: 1,
       numberOfOutputs: 1,
+      outputChannelCount: [1],
       channelCount: 1,
-      processorOptions: { wasmModule: module, attenuationLimit: 100 },
+      processorOptions: { wasmModule: module, attenuationLimit: this.attenuationLimit },
     });
     const dest = ctx.createMediaStreamDestination();
+    dest.channelCount = 1;
     source.connect(node).connect(dest);
     this.nodes = [source, node, dest];
+    this.worklet = node;
     this.processedTrack = dest.stream.getAudioTracks()[0];
   }
 
   private teardown() {
+    this.worklet = undefined;
     for (const n of this.nodes) n.disconnect();
     this.nodes = [];
     this.processedTrack?.stop();

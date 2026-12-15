@@ -161,3 +161,9 @@ export const PhoneIcon = (p: P) => (
     <path d="M11 18h2" />
   </Svg>
 );
+export const TabletIcon = (p: P) => (
+  <Svg {...p}>
+    <rect x="4" y="2" width="16" height="20" rx="2.5" />
+    <path d="M11 18h2" />
+  </Svg>
+);

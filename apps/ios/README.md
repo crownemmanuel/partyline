@@ -93,9 +93,9 @@ folder is missing) and cover the §5.1 routing table.
 
 ## Shipping with TestFlight
 
-Nothing here has been uploaded. Every step below uses your Apple account; do them when ready.
+Release builds use the existing PartyLine App Store Connect record. The app and widget use separate Release bundle IDs in `project.yml`. Debug builds retain the local identifiers.
 
-**Once**
+**For a new deployment under a different account**
 1. Join the Apple Developer Program (paid; a free Personal Team cannot use TestFlight).
 2. Pick a bundle ID you own, e.g. `com.<you>.partyline`, and set `PRODUCT_BUNDLE_IDENTIFIER` in
    `project.yml` (`com.partyline.app` may already be registered to someone else). Set

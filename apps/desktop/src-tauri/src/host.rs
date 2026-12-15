@@ -89,13 +89,9 @@ impl Host {
         let db = Db::open(&opts.data_dir.join("partyline.db"))?;
         let loaded = config::load_or_init(&db)?;
         let lan = tls::lan_ipv4s();
-        let mut cert = tls::load_or_create(&opts.data_dir, None)?;
-        if let Some(ip) = lan.first() {
-            if !cert.sans.contains(&ip.to_string()) {
-                tracing::warn!("LAN IP {ip} not in certificate; regenerating (fingerprint changes)");
-                cert = tls::load_or_create(&opts.data_dir, Some(tls::wanted_sans()))?;
-            }
-        }
+        // Native clients pin the certificate itself. A change of LAN address is not a
+        // change of host identity. Refresh SANs at certificate renewal only.
+        let cert = tls::load_or_create(&opts.data_dir)?;
         let fp = cert.fingerprint.clone();
         let world = World::new(db, loaded.server, loaded.settings, fp.clone())?;
         let lk = LiveKitAdmin::new(loaded.livekit_key.clone(), loaded.livekit_secret.clone(), opts.livekit_port);
@@ -182,7 +178,7 @@ impl Host {
                         _ = stop_rx.changed() => return,
                     }
                     let Some(host) = h.upgrade() else { return };
-                    host.check_ip(&tls_cfg).await;
+                    host.check_ip().await;
                 }
             });
         }
@@ -219,7 +215,7 @@ impl Host {
         }
     }
 
-    async fn check_ip(&self, tls_cfg: &RustlsConfig) {
+    async fn check_ip(&self) {
         let now = tls::lan_ipv4s();
         let changed = {
             let mut l = self.lan.lock().unwrap();
@@ -235,18 +231,6 @@ impl Host {
             return;
         }
         if let Some(ip) = now.first() {
-            if let Ok(cert) = tls::load_or_create(&self.opts.data_dir, None) {
-                if !cert.sans.contains(&ip.to_string()) {
-                    // native apps pinned the old fingerprint and will ask to trust again
-                    if let Ok(new) = tls::load_or_create(&self.opts.data_dir, Some(tls::wanted_sans())) {
-                        let _ = tls_cfg.reload_from_pem(new.cert_pem.into_bytes(), new.key_pem.into_bytes()).await;
-                        self.core.with(|w| {
-                            w.fingerprint = new.fingerprint.clone();
-                            w.broadcast_server();
-                        });
-                    }
-                }
-            }
             if let Some(s) = self.sidecar.lock().await.as_ref() {
                 s.set_node_ip(ip.to_string());
             }
@@ -261,6 +245,9 @@ impl Host {
         });
         tokio::time::sleep(Duration::from_millis(200)).await;
         self.core.with(|w| {
+            for (_, r) in w.remotes.drain() {
+                let _ = r.tx.send(Out::Close(1001, "shutdown".into()));
+            }
             for (_, s) in w.sessions.drain() {
                 let _ = s.tx.send(Out::Close(1001, "shutdown".into()));
             }

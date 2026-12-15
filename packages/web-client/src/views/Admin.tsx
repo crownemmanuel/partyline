@@ -4,7 +4,9 @@ import { UpdateNotice } from "../components/UpdateNotice";
 import type { Device, Group, TargetRef, TalkMode } from "@partyline/protocol";
 import {
   isTauri,
+  isRemote,
   invoke,
+  requestRemoteLink,
   selectMe,
   send,
   setGroupVolume,
@@ -41,6 +43,7 @@ import {
   SignalIcon,
   SpeakerIcon,
   SpeakerOffIcon,
+  TabletIcon,
   TargetIcon,
   UnlockIcon,
   WaveIcon,
@@ -60,12 +63,14 @@ const icon = "h-4 w-4";
 export function Admin() {
   const s = useStore();
   const me = selectMe(s)!;
-  const [sheet, setSheet] = useState<"settings" | "server" | null>(null);
+  const [sheet, setSheet] = useState<"settings" | "server" | "remote" | null>(null);
   const talking = useTalkingToMe();
+  const remote = isRemote();
 
   return (
     <div className="flex min-h-full flex-col bg-neutral-950">
-      <AudioUnlock />
+      {!remote && <AudioUnlock />}
+      {remote && <RemoteBanner />}
       <header className="flex flex-wrap items-center gap-x-5 gap-y-3 border-b border-white/[0.06] px-5 py-4">
         <div className="mr-auto flex min-w-0 items-center gap-3">
           <img src="/favicon.png?v=2" alt="" className="h-10 w-10 shrink-0" />
@@ -87,10 +92,23 @@ export function Admin() {
             <LayersIcon className={icon} />
             Groups & server
           </button>
-          <button onClick={() => setSheet("settings")} className={`${btnBase} ${ghost} px-3 py-2 text-sm`} title="Your settings">
-            <GearIcon className={icon} />
-            {me.displayName}
-          </button>
+          {remote ? (
+            <span className={`${btnBase} bg-[#3a7bd5]/15 px-3 py-2 text-sm text-[#8fb8f0]`} title="This screen controls the host computer's mic and speakers">
+              <TabletIcon className={icon} />
+              Remote · {me.displayName}
+            </span>
+          ) : (
+            <>
+              <button onClick={() => setSheet("remote")} className={`${btnBase} ${ghost} px-3 py-2 text-sm`} title="Control this console from an iPad or another browser">
+                <TabletIcon className={icon} />
+                Remote{s.remotes > 0 && <span className="rounded-full bg-emerald-500/20 px-1.5 text-[11px] text-emerald-300">{s.remotes}</span>}
+              </button>
+              <button onClick={() => setSheet("settings")} className={`${btnBase} ${ghost} px-3 py-2 text-sm`} title="Your settings">
+                <GearIcon className={icon} />
+                {me.displayName}
+              </button>
+            </>
+          )}
         </div>
       </header>
       {isTauri() && <HostPanel />}
@@ -102,6 +120,7 @@ export function Admin() {
       </main>
       {sheet === "settings" && <SettingsSheet onClose={() => setSheet(null)} />}
       {sheet === "server" && <ServerSheet onClose={() => setSheet(null)} />}
+      {sheet === "remote" && <RemoteSheet onClose={() => setSheet(null)} />}
       <MessagesDock bubble="desktop" />
     </div>
   );
@@ -141,7 +160,7 @@ async function copyText(text: string) {
     ta.remove();
     if (!ok) return toast("Couldn't copy. Select the link and copy it by hand.", "error");
   }
-  toast("Join link copied", "info", 2500);
+  toast("Link copied", "info", 2500);
 }
 
 function CopyLinkButton({ link, className = "" }: { link: string; className?: string }) {
@@ -283,6 +302,68 @@ function AppSheet({ link, onClose }: { link: string | null; onClose(): void }) {
   );
 }
 
+// ------------------------------------------------------------------ remote control (PROTOCOL §3.6)
+
+/** Host side: QR + link that opens this console on an iPad as a controller for this computer. */
+function RemoteSheet({ onClose }: { onClose(): void }) {
+  const token = useStore((s) => s.remoteLink);
+  const count = useStore((s) => s.remotes);
+  const base = useLanBase();
+  useEffect(() => {
+    requestRemoteLink().catch(() => {});
+  }, []);
+  const link = base && token ? `${base}/#remote=${token}` : null;
+  return (
+    <Sheet title="Remote control" onClose={onClose}>
+      <div className="flex flex-col items-center gap-4">
+        <div className="text-center text-sm text-slate-400">
+          Open this on an iPad or any browser on the show's Wi-Fi. It shows this console, and its Talk buttons switch <b className="text-slate-200">this computer's</b> mic,
+          so you can wear the headset here and drive it from the tablet.
+        </div>
+        {link ? (
+          <>
+            <div className="rounded-2xl bg-white p-4">
+              <QRCodeSVG value={link} size={240} />
+            </div>
+            <div className="flex w-full items-center gap-2">
+              <input readOnly value={link} onFocus={(e) => e.currentTarget.select()} className="min-w-0 flex-1 font-mono text-xs" aria-label="Remote control link" />
+              <CopyLinkButton link={link} className="shrink-0 py-2" />
+            </div>
+          </>
+        ) : (
+          <div className="text-slate-400">{base ? "Getting the link…" : "No LAN address found. Connect this computer to the show's Wi-Fi."}</div>
+        )}
+        <div className="flex w-full items-center justify-between gap-3 rounded-xl bg-black/40 p-3 text-sm">
+          <span className="flex items-center gap-2">
+            <span className={`h-2 w-2 rounded-full ${count ? "bg-emerald-400" : "bg-slate-600"}`} />
+            {count ? `${count} remote${count > 1 ? "s" : ""} connected` : "No remote connected"}
+          </span>
+          <button
+            onClick={() => confirm("Make a new link? Anyone using the old one is disconnected.") && requestRemoteLink(true).catch(() => {})}
+            className={`${btnBase} ${ghost} ${sm}`}
+          >
+            <RefreshIcon className={icon} />
+            New link
+          </button>
+        </div>
+        <div className="text-center text-xs text-slate-500">
+          Anyone with this link can talk as you and run the show, so share it only with the producer. The browser warns about the certificate once; tap through.
+        </div>
+      </div>
+    </Sheet>
+  );
+}
+
+/** Remote side: say plainly when the host can't act on our taps. */
+function RemoteBanner() {
+  const me = useStore(selectMe);
+  const ws = useStore((s) => s.ws);
+  if (ws !== "open") return <div className="w-full bg-amber-500 py-2 text-center text-sm font-semibold text-black">Reconnecting to the host…</div>;
+  if (!me?.live.online) return <div className="w-full bg-red-600 py-2 text-center text-sm font-semibold text-white">The host app is offline. Talk buttons do nothing until it's back.</div>;
+  if (!me.live.rtcConnected) return <div className="w-full bg-amber-500 py-2 text-center text-sm font-semibold text-black">The host's audio is reconnecting.</div>;
+  return null;
+}
+
 // ------------------------------------------------------------------ host status (Tauri host mode)
 
 interface LocalInfo {
@@ -377,7 +458,7 @@ function TalkPanel() {
             {me.live.speakerMuted ? <SpeakerOffIcon className={icon} /> : <SpeakerIcon className={icon} />}
             {me.live.speakerMuted ? "Speaker off" : "Speaker"}
           </button>
-          <VoiceIsolationButton className={`rounded-xl ${sm}`} />
+          {!isRemote() && <VoiceIsolationButton className={`rounded-xl ${sm}`} />}
         </div>
       </div>
       <div className="mb-3 grid grid-cols-2 rounded-xl bg-black/40 p-1" role="radiogroup" aria-label="Talk mode">

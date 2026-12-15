@@ -38,6 +38,7 @@ struct Ctl {
     browser: Option<mdns::Browser>,
     home_url: Mutex<Option<tauri::Url>>,
     prefs_path: PathBuf,
+    bundled_apk: Option<PathBuf>,
 }
 
 impl Ctl {
@@ -58,7 +59,11 @@ async fn do_host_start(ctl: &Ctl) -> Result<String, String> {
     }
     let mut h = ctl.host.lock().await;
     if h.is_none() {
-        *h = Some(Host::start(HostOptions::from_env()).await.map_err(|e| format!("{e:#}"))?);
+        let mut opts = HostOptions::from_env();
+        if std::env::var_os("PARTYLINE_APK").is_none() {
+            opts.apk_path = ctl.bundled_apk.clone().or(opts.apk_path);
+        }
+        *h = Some(Host::start(opts).await.map_err(|e| format!("{e:#}"))?);
     }
     let mut p = ctl.prefs();
     p.role = "host".into();
@@ -208,6 +213,8 @@ pub fn run() {
                 browser: mdns::Browser::start().map_err(|e| tracing::warn!("mDNS browse: {e}")).ok(),
                 home_url: Mutex::new(None),
                 prefs_path,
+                // Linux packages install resources under the app's resource directory, not beside the exe.
+                bundled_apk: app.path().resource_dir().ok().map(|d| d.join("resources/partyline.apk")).filter(|p| p.is_file()),
             };
             let window = app.get_webview_window("main").expect("main window");
             *ctl.home_url.lock().unwrap() = window.url().ok();

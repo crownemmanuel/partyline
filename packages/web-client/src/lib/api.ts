@@ -2,7 +2,7 @@
 // the host, and the desktop app loads it from its loopback host/proxy.
 import type { ErrorCode, InfoResponse, JoinRequest, JoinResponse, Message, SessionResponse } from "@partyline/protocol";
 
-export const APP_VERSION = "0.1.0";
+export const APP_VERSION = "0.2.1";
 
 export class ApiError extends Error {
   constructor(public status: number, public code: ErrorCode | "network", message: string, public retryAfter?: number) {
@@ -17,6 +17,7 @@ async function call<T>(path: string, init: RequestInit = {}, token?: string): Pr
       ...init,
       headers: { "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}), ...(init.headers ?? {}) },
       cache: "no-store",
+      signal: AbortSignal.timeout(8000),
     });
   } catch (e) {
     throw new ApiError(0, "network", "Cannot reach the server");

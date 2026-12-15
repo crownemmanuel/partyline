@@ -24,6 +24,9 @@ final class RoomController: NSObject, ObservableObject {
     private var myId: String?
     private var lastRouting: RoutingEngine.Result?
     private var lastAllowedSids: Set<String>?
+    private var permissionsTask: Task<Void, Never>?
+    private var desiredSids = Set<String>()
+    private var micRetry: Task<Void, Never>?
 
     private var micDesired = false
     /// WebRTC's own noise suppression on the mic track ("basic" voice isolation). Off while
@@ -31,7 +34,7 @@ final class RoomController: NSObject, ObservableObject {
     private(set) var noiseSuppression = true
     private var micReconciling = false
 
-    var isConnected: Bool { connection == .connected }
+    var isConnected: Bool { connection == .connected && micTrack != nil }
     var localSpeaking: Bool { myId.map { speakingIds.contains($0) } ?? false }
 
     func connect(url: String, token: String, myId: String) async throws {
@@ -52,23 +55,52 @@ final class RoomController: NSObject, ObservableObject {
         }
         connection = .connected
         lastAllowedSids = nil
-        try await publishMic()
-        onRosterChange?()
-        onStatusChange?()
+        await restoreMic()
     }
 
     func disconnect() async {
-        micTrack = nil
-        lastAllowedSids = nil
+        resetPublication()
+        lastRouting = nil
         await room.disconnect()
         connection = .disconnected
         speakingIds = []
     }
 
+    private func resetPublication() {
+        permissionsTask?.cancel()
+        permissionsTask = nil
+        micRetry?.cancel()
+        micRetry = nil
+        micTrack = nil
+        lastAllowedSids = nil
+    }
+
+    /// Retain incoming audio when publication fails. A connected room alone cannot send speech.
+    private func restoreMic() async {
+        guard connection == .connected, micTrack == nil else { return }
+        do {
+            try await publishMic()
+            reapply()
+            onStatusChange?()
+        } catch {
+            log.error("Mic publication failed, retrying: \(error.localizedDescription)")
+            guard connection == .connected, !Task.isCancelled else { return }
+            micRetry = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                guard !Task.isCancelled else { return }
+                await self?.restoreMic()
+            }
+        }
+    }
+
     /// Publish once, muted, with nobody permitted until routing runs (ARCHITECTURE §4.3).
     private func publishMic() async throws {
         let lp = room.localParticipant
-        if lp.audioTracks.contains(where: { $0.name == "mic" }) { return }
+        if let existing = lp.audioTracks.first(where: { $0.name == "mic" })?.track as? LocalAudioTrack {
+            micTrack = existing
+            return
+        }
+        lastAllowedSids = nil
         try await lp.setTrackSubscriptionPermissions(allParticipantsAllowed: false, trackPermissions: [])
         let track = await LocalAudioTrack.createTrack(
             name: "mic",
@@ -76,11 +108,12 @@ final class RoomController: NSObject, ObservableObject {
                                          highpassFilter: true),
             reportStatistics: true)
         track.add(delegate: self)
-        let options = AudioPublishOptions(name: "mic", encoding: AudioEncoding(maxBitrate: 32000), dtx: true, red: true)
+        let options = AudioPublishOptions(name: "mic", encoding: AudioEncoding(maxBitrate: 48_000), dtx: true, red: true)
         _ = try await lp.publish(audioTrack: track, options: options)
+        // Keep the publisher closed until the latest listener permissions are in force.
+        try await track.mute()
+        guard connection == .connected, !Task.isCancelled else { return }
         micTrack = track
-        if !micDesired { try? await track.mute() }
-        reconcileMic()
     }
 
     /// Capture options are fixed per track, so a change re-publishes the mic (a ~100 ms gap).
@@ -89,13 +122,11 @@ final class RoomController: NSObject, ObservableObject {
         noiseSuppression = on
         guard connection == .connected, micTrack != nil else { return }
         Task {
-            micTrack = nil
+            resetPublication()
             if let pub = room.localParticipant.audioTracks.first(where: { $0.name == "mic" }) as? LocalTrackPublication {
                 try? await room.localParticipant.unpublish(publication: pub)
             }
-            lastAllowedSids = nil
-            do { try await publishMic() } catch { log.error("mic re-publish failed: \(error.localizedDescription)") }
-            reapply()
+            await restoreMic()
         }
     }
 
@@ -106,18 +137,21 @@ final class RoomController: NSObject, ObservableObject {
     }
 
     private func reconcileMic() {
-        guard !micReconciling, let track = micTrack else { return }
+        guard !micReconciling, let track = micTrack, track.isMuted == micDesired else { return }
+        if micDesired && lastAllowedSids != desiredSids { return }
         micReconciling = true
         Task {
             while let t = micTrack, t === track, t.isMuted == micDesired {
+                if micDesired && lastAllowedSids != desiredSids { break }
                 do {
                     if micDesired { try await t.unmute() } else { try await t.mute() }
                 } catch {
                     log.error("mic \(self.micDesired ? "unmute" : "mute") failed: \(error.localizedDescription)")
-                    break
+                    try? await Task.sleep(nanoseconds: 250_000_000)
                 }
             }
             micReconciling = false
+            if micTrack !== track { reconcileMic() }
         }
     }
 
@@ -132,16 +166,8 @@ final class RoomController: NSObject, ObservableObject {
                 allowedSids.insert(sid)
             }
         }
-        if allowedSids != lastAllowedSids {
-            lastAllowedSids = allowedSids
-            let perms = allowedSids.map { ParticipantTrackPermission(participantSid: $0, allTracksAllowed: true) }
-            Task {
-                do { try await room.localParticipant.setTrackSubscriptionPermissions(allParticipantsAllowed: false, trackPermissions: perms) } catch {
-                    log.error("permissions failed: \(error.localizedDescription)")
-                    lastAllowedSids = nil
-                }
-            }
-        }
+        desiredSids = allowedSids
+        updatePermissions()
 
         for p in remotes {
             guard let id = p.identity?.stringValue else { continue }
@@ -149,10 +175,32 @@ final class RoomController: NSObject, ObservableObject {
             for pub in p.audioTracks {
                 guard let rpub = pub as? RemoteTrackPublication else { continue }
                 if let track = rpub.track as? RemoteAudioTrack { track.volume = play.enabled ? play.volume : 0 }
-                if rpub.isSubscribed, rpub.isEnabled != play.enabled {
-                    Task { try? await rpub.set(enabled: play.enabled) }
+                // Keep subscription settings alone. A delayed disable can race a quick unmute
+                // and leave the SFU sending no audio even after local volume is restored.
+            }
+        }
+    }
+
+    /// Serialize SDK calls. An old route must never win a race with a newer press or release.
+    private func updatePermissions() {
+        guard isConnected, permissionsTask == nil else { return }
+        guard desiredSids != lastAllowedSids else { reconcileMic(); return }
+        permissionsTask = Task {
+            while !Task.isCancelled, isConnected, lastAllowedSids != desiredSids {
+                let next = desiredSids
+                let permissions = next.map { ParticipantTrackPermission(participantSid: $0, allTracksAllowed: true) }
+                do {
+                    try await room.localParticipant.setTrackSubscriptionPermissions(allParticipantsAllowed: false, trackPermissions: permissions)
+                    guard !Task.isCancelled else { return }
+                    lastAllowedSids = next
+                } catch {
+                    log.error("Permissions failed: \(error.localizedDescription)")
+                    try? await Task.sleep(nanoseconds: 500_000_000)
                 }
             }
+            guard !Task.isCancelled else { return }
+            permissionsTask = nil
+            reconcileMic()
         }
     }
 
@@ -175,7 +223,7 @@ extension RoomController: RoomDelegate {
             case .connected: self.setConnection(.connected)
             case .reconnecting: self.setConnection(.reconnecting)
             case .connecting: self.setConnection(.connecting)
-            case .disconnected: self.setConnection(.disconnected); self.micTrack = nil; self.lastAllowedSids = nil
+            case .disconnected: self.resetPublication(); self.setConnection(.disconnected)
             default: break
             }
         }
@@ -184,12 +232,9 @@ extension RoomController: RoomDelegate {
     nonisolated func room(_ room: Room, didCompleteReconnectWithMode reconnectMode: ReconnectMode) {
         Task { @MainActor in
             // A full reconnect re-publishes only unmuted tracks; the mic must always be published.
-            self.lastAllowedSids = nil
-            if !room.localParticipant.audioTracks.contains(where: { $0.name == "mic" }) {
-                self.micTrack = nil
-                try? await self.publishMic()
-            }
-            self.reapply()
+            self.resetPublication()
+            self.setConnection(.connected)
+            await self.restoreMic()
         }
     }
 

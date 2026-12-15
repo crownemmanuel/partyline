@@ -35,8 +35,14 @@ final class AudioSessionController: ObservableObject {
         })
         observers.append(nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
-                self?.log.error("media services reset; reconfiguring")
-                self?.configure()
+                guard let self else { return }
+                self.log.error("media services reset; reconfiguring")
+                if self.isActive, let handle = self.onInterruption {
+                    handle(true, false)
+                    handle(false, true)
+                } else {
+                    self.configure()
+                }
             }
         })
         refreshRoute()
@@ -61,8 +67,12 @@ final class AudioSessionController: ObservableObject {
 
     /// CallKit `didActivate`: let LiveKit's engine run.
     func didActivate() {
+        do { try enableEngine() } catch { log.error("engine enable failed: \(error.localizedDescription)") }
+    }
+
+    private func enableEngine() throws {
+        try AudioManager.shared.setEngineAvailability(.default)
         isActive = true
-        do { try AudioManager.shared.setEngineAvailability(.default) } catch { log.error("engine enable failed: \(error.localizedDescription)") }
         refreshRoute()
     }
 
@@ -76,7 +86,7 @@ final class AudioSessionController: ObservableObject {
     func activateWithoutCallKit() throws {
         configure()
         try AVAudioSession.sharedInstance().setActive(true)
-        didActivate()
+        try enableEngine()
     }
 
     func deactivateWithoutCallKit() {

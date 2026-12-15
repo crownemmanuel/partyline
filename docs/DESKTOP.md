@@ -59,8 +59,9 @@ Behaviors to get right:
 - **Remove** = revoke token + `RemoveParticipant` + `kicked` message + close its WS.
 - **Token refresh**: each WS session has a timer; send `token.refreshed` 5 min before expiry.
 - **Server shutdown**: on app quit send `server.shutdown`, stop sidecar, unregister mDNS.
-- **IP change** (laptop moves networks): regenerate cert SANs if a new IP is not covered
-  (fingerprint changes → native apps will re-prompt; document), restart sidecar, re-advertise.
+- **IP change**: refresh discovery when the LAN address list changes. Restart the sidecar only
+  when the selected media address changes. Prefer the default route on private networks.
+  Keep the pinned certificate through address changes and refresh its addresses on renewal.
 - **Roster broadcast**: coalesce `device.upsert` so a flood of `status` does not spam clients
   (max one upsert per device per 250 ms, except `micLive` which is immediate).
 

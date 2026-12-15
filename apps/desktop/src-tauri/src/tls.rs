@@ -14,12 +14,11 @@ pub struct CertFiles {
     pub cert_pem: String,
     pub key_pem: String,
     pub fingerprint: String,
-    pub sans: Vec<String>,
 }
 
 /// LAN IPv4 addresses, best first: RFC1918 before VPN/CGNAT (Tailscale 100.64/10) and link-local.
 pub fn lan_ipv4s() -> Vec<Ipv4Addr> {
-    let mut v: Vec<Ipv4Addr> = if_addrs::get_if_addrs()
+    let v: Vec<Ipv4Addr> = if_addrs::get_if_addrs()
         .unwrap_or_default()
         .into_iter()
         .filter(|i| !i.is_loopback())
@@ -28,7 +27,20 @@ pub fn lan_ipv4s() -> Vec<Ipv4Addr> {
             _ => None,
         })
         .collect();
-    v.sort_by_key(|ip| rank(*ip));
+    // UDP connect asks the OS for its route without transmitting a packet. Prefer the
+    // active LAN to VM bridges, but never promote a VPN/CGNAT address above a private LAN.
+    let preferred = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok().and_then(|s| {
+        s.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
+        match s.local_addr().ok()?.ip() {
+            IpAddr::V4(ip) if ip.is_private() => Some(ip),
+            _ => None,
+        }
+    });
+    ordered_addresses(v, preferred)
+}
+
+fn ordered_addresses(mut v: Vec<Ipv4Addr>, preferred: Option<Ipv4Addr>) -> Vec<Ipv4Addr> {
+    v.sort_by_key(|ip| (Some(*ip) != preferred, rank(*ip), *ip));
     v.dedup();
     v
 }
@@ -78,18 +90,17 @@ fn stored_cert_ok(dir: &Path) -> bool {
 
 /// Load the stored cert, or make one with the given SANs: P-256, 820 days, serverAuth EKU
 /// (both required by iOS/macOS for TLS server certs, self-signed included).
-pub fn load_or_create(dir: &Path, force_sans: Option<Vec<String>>) -> Result<CertFiles> {
+pub fn load_or_create(dir: &Path) -> Result<CertFiles> {
     let cp = dir.join("cert.pem");
     let kp = dir.join("key.pem");
     let sp = dir.join("cert.sans.json");
-    if force_sans.is_none() && cp.exists() && kp.exists() && stored_cert_ok(dir) {
+    if cp.exists() && kp.exists() && stored_cert_ok(dir) {
         let cert_pem = std::fs::read_to_string(&cp)?;
         let key_pem = std::fs::read_to_string(&kp)?;
         let der = pem_to_der(&cert_pem)?;
-        let sans = std::fs::read_to_string(&sp).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-        return Ok(CertFiles { fingerprint: fingerprint_der(&der), cert_pem, key_pem, sans });
+        return Ok(CertFiles { fingerprint: fingerprint_der(&der), cert_pem, key_pem });
     }
-    let sans = force_sans.unwrap_or_else(wanted_sans);
+    let sans = wanted_sans();
     let mut params = CertificateParams::default();
     let mut dn = DistinguishedName::new();
     dn.push(DnType::CommonName, format!("PartyLine {}", host_name()));
@@ -115,7 +126,7 @@ pub fn load_or_create(dir: &Path, force_sans: Option<Vec<String>>) -> Result<Cer
     std::fs::write(&sp, serde_json::to_string(&sans)?)?;
     std::fs::write(dir.join("cert.meta.json"), serde_json::json!({ "profile": CERT_PROFILE, "notAfter": params.not_after.unix_timestamp() }).to_string())?;
     tracing::info!("generated TLS certificate for {:?}", sans);
-    Ok(CertFiles { fingerprint: fingerprint_der(cert.der()), cert_pem, key_pem, sans })
+    Ok(CertFiles { fingerprint: fingerprint_der(cert.der()), cert_pem, key_pem })
 }
 
 fn pem_to_der(pem: &str) -> Result<Vec<u8>> {
@@ -167,4 +178,31 @@ pub fn client_config(verifier: Arc<PinnedVerifier>) -> Arc<rustls::ClientConfig>
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
     Arc::new(cfg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn route_beats_bridge_and_secondary_order_is_stable() {
+        let lan = Ipv4Addr::new(10, 0, 0, 5);
+        let bridge = Ipv4Addr::new(192, 168, 64, 1);
+        let other = Ipv4Addr::new(10, 0, 0, 2);
+        let vpn = Ipv4Addr::new(100, 80, 1, 1);
+        assert_eq!(ordered_addresses(vec![bridge, other, vpn, lan, bridge], Some(lan)), [lan, bridge, other, vpn]);
+        assert_eq!(ordered_addresses(vec![lan, other], None), ordered_addresses(vec![other, lan], None));
+    }
+
+    #[test]
+    fn renewal_is_independent_of_discovery_addresses() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let first = load_or_create(&dir).unwrap();
+        std::fs::write(dir.join("cert.sans.json"), "[]").unwrap();
+        assert_eq!(load_or_create(&dir).unwrap().fingerprint, first.fingerprint);
+        std::fs::remove_file(dir.join("cert.meta.json")).unwrap();
+        assert_ne!(load_or_create(&dir).unwrap().fingerprint, first.fingerprint);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

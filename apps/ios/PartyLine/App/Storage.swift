@@ -69,6 +69,11 @@ final class Storage {
         set { defaults.set(newValue?.rawValue, forKey: "talkMode") }
     }
 
+    var leftSession: Bool {
+        get { defaults.bool(forKey: "leftSession") }
+        set { defaults.set(newValue, forKey: "leftSession") }
+    }
+
     var autoJoinCall: Bool {
         get { defaults.object(forKey: "autoJoinCall") as? Bool ?? true }
         set { defaults.set(newValue, forKey: "autoJoinCall") }

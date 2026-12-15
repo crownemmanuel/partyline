@@ -32,8 +32,24 @@ class RoutingEngineTest {
     private fun allowed(me: String, r: Map<String, Device>) =
         RoutingEngine.compute(me, r, settings, r.keys - me).allowedSubscribers
 
+    /** Who reaches me by the roster (the UI's view; delivery itself is the publisher's `allowed`). */
     private fun hears(me: String, r: Map<String, Device>) =
+        RoutingEngine.compute(me, r, settings, r.keys - me).audible
+
+    private fun playing(me: String, r: Map<String, Device>) =
         RoutingEngine.compute(me, r, settings, r.keys - me).playing()
+
+    @Test fun `reconnect restores only permitted targets`() {
+        val r = base()
+        val camera = r.getValue("C1")
+        val groups = listOf(Group("camera", "Camera"), Group("backstage", "Backstage"))
+        fun ok(vararg t: String) = RoutingEngine.canRestoreTargets(camera, t.toList(), r, groups)
+        assertTrue(ok("g:camera", "d:P", "d:C2"))
+        assertFalse(ok("d:B1"))
+        assertFalse(ok("g:camera", "g:backstage"))
+        assertFalse(ok("d:missing"))
+        assertFalse(ok("all"))
+    }
 
     @Test fun `producer talks to camera - only camera may subscribe`() {
         assertEquals(setOf("C1", "C2"), allowed("P", base()))
@@ -84,11 +100,19 @@ class RoutingEngineTest {
     @Test fun `speaker mute and local mute disable playback, volume is passed through`() {
         val r = base().toMutableMap()
         r["C1"] = dev("C1", "camera", speakerMuted = true)
-        assertTrue(hears("C1", r).isEmpty())
+        assertTrue(playing("C1", r).isEmpty())
         val res = RoutingEngine.compute("C2", base(), settings, listOf("P", "C1"), localMute = mapOf("P" to true), localVolume = mapOf("C1" to 0.5))
         assertFalse(res.playback.getValue("P").enabled)
         assertTrue(res.playback.getValue("C1").enabled)
         assertEquals(0.5, res.playback.getValue("C1").volume, 0.0)
+    }
+
+    @Test fun `delivered audio plays even when my roster has the talker's old targets`() {
+        // C1 really talks to d:B1 now (so LiveKit delivers to B1); B1's roster still says g:camera.
+        val r = base()
+        assertFalse("C1" in hears("B1", r))
+        assertTrue("C1" in playing("B1", r))
+        assertFalse("P" in playing("C1", r + ("P" to dev("P", "producer", admin = true, adminMuted = true))))
     }
 
     @Test fun `empty talk targets publish to nobody`() {

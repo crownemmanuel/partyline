@@ -48,6 +48,13 @@ final class PinnedTLSProxy: @unchecked Sendable {
         }
     }
 
+    /// Keep the same pin and loopback port during SDK reconnects after a host address change.
+    func updateUpstream(host: String, port: Int) {
+        queue.sync {
+            if let old = upstream { upstream = (host, port, old.pin) }
+        }
+    }
+
     func stop() {
         queue.async {
             self.listener?.cancel()

@@ -82,10 +82,14 @@ final class SessionCoordinator: ObservableObject {
     private var sessionTask: Task<Void, Never>?
     private var livekitToken: String?
     private var livekitPath = "/rtc"
-    private var connectingRoom = false
+    private var roomTask: Task<Void, Never>?
+    private var teardown: Task<Void, Never>?
     private var wasLive = false
     private var disconnectedSince: Date?
     private var nextReconnectDelay: TimeInterval?
+    private var targetAck: String?
+    private var listenAck: String?
+    private var listenPending = false
     private var lastStatus: StatusReport?
     private var lastStatusAt = Date.distantPast
     private var statusTimer: Timer?
@@ -186,6 +190,13 @@ final class SessionCoordinator: ObservableObject {
                 .store(in: &bag)
         }
         if #available(iOS 17, *) {
+            NotificationCenter.default.addObserver(forName: .partyLineLeaveSession, object: nil, queue: .main) { [weak self] note in
+                guard let id = note.object as? String else { return }
+                MainActor.assumeIsolated {
+                    guard let self, (self.liveActivity as? LiveActivityController)?.activityID == id else { return }
+                    self.leave()
+                }
+            }
             NotificationCenter.default.addObserver(forName: .partyLineSetActivityMic, object: nil, queue: .main) { [weak self] note in
                 guard let intent = note.object as? SetActivityMicIntent else { return }
                 MainActor.assumeIsolated { self?.setActivityMic(intent) }
@@ -204,7 +215,7 @@ final class SessionCoordinator: ObservableObject {
         browser.start()
         if let saved = storage.savedServer, storage.deviceToken != nil, storage.pin(for: saved.serverId) != nil {
             serverName = saved.name
-            if storage.autoJoinCall {
+            if storage.autoJoinCall && !storage.leftSession {
                 startSession(initial: nil)
             } else {
                 phase = .offLine
@@ -367,20 +378,30 @@ final class SessionCoordinator: ObservableObject {
     /// Starts intercom audio and the control/LiveKit loop.
     func startSession(initial: SessionResponse?) {
         guard let saved = storage.savedServer else { phase = .discovering; return }
+        storage.leftSession = false
         phase = .onLine
         link = .connecting
         wasLive = false
+        disconnectedSince = nil
+        targetAck = nil
+        listenAck = nil
+        listenPending = false
         certPromptedFor = nil
         sessionTask?.cancel()
+        let previousTeardown = teardown
         sessionTask = Task { [weak self] in
             guard let self else { return }
+            await previousTeardown?.value
+            guard !Task.isCancelled else { return }
             do {
                 try await self.call.start(serverName: saved.name)
             } catch {
+                guard !Task.isCancelled else { return }
                 self.errorText = (self.call.state.failedMessage) ?? error.localizedDescription
                 self.phase = .offLine
                 return
             }
+            guard !Task.isCancelled else { return }
             self.remote.enable()
             await self.runLoop(initial: initial)
         }
@@ -403,6 +424,7 @@ final class SessionCoordinator: ObservableObject {
                 let ok = await runSocket(address: saved.address, pin: pin, token: token)
                 if ok { attempt = 0 }
             } catch let e as ServerClientError {
+                guard !Task.isCancelled else { return }
                 if e.code == "revoked" || e.code == "invalid_token" {
                     kicked(message: e.localizedDescription)
                     return
@@ -419,6 +441,7 @@ final class SessionCoordinator: ObservableObject {
             nextReconnectDelay = nil
             attempt += 1
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard !Task.isCancelled else { return }
             if attempt >= 2 { await rediscover() }
             updateOffline()
         }
@@ -449,8 +472,10 @@ final class SessionCoordinator: ObservableObject {
         livekitToken = resp.livekitToken
         if let url = resp.livekitUrl { livekitPath = URL(string: url)?.path.nonEmpty ?? url }
         roster.groups = resp.groups
-        roster.devices[resp.me.id] = resp.me
-        adoptMe(resp.me, initial: me == nil)
+        if disconnectedSince == nil {
+            roster.devices[resp.me.id] = resp.me
+            adoptMe(resp.me, initial: true)
+        }
         // Request the activity while joining in the foreground, before the user locks.
         if #available(iOS 16.2, *) { syncLiveActivity() }
     }
@@ -477,6 +502,7 @@ final class SessionCoordinator: ObservableObject {
         if let addr = try? await BonjourBrowser.resolve(found), addr != saved.address {
             log.info("server moved to \(addr.display)")
             saved.address = addr
+            proxy.updateUpstream(host: addr.host, port: addr.port)
             saved.name = found.name
             storage.savedServer = saved
         }
@@ -493,14 +519,59 @@ final class SessionCoordinator: ObservableObject {
             if let n = w.server?.name { serverName = n }
             if let t = w.livekitToken { livekitToken = t }
             if let m = w.messages { messages = m.sorted { $0.ts < $1.ts } }
-            adoptMe(w.me, initial: true)
+            let reconnect = disconnectedSince != nil
+            let previous = me
+            let targets = talkTargets
+            let muted = speakerMuted
+            let sameAssignment = previous?.id == w.me.id && previous?.groupId == w.me.groupId
+                && previous?.isAdmin == w.me.isAdmin && previous?.canTalkGroupIds == w.me.canTalkGroupIds
+            let restore = reconnect && sameAssignment && RoutingEngine.canRestore(targets, for: w.me, roster: roster)
+            targetAck = nil
+            listenAck = nil
+            if !restore || w.me.adminMuted || (w.me.forcedTalkMode == .ptt && previous?.forcedTalkMode != .ptt) {
+                talkActive = false
+                replyHeld = false
+            }
+            var current = w.me
+            if reconnect && sameAssignment && listenPending, let listen = previous?.listenGroupIds {
+                current.listenGroupIds = listen.filter { roster.group($0) != nil }
+            }
+            if restore { current.live.talkTargets = targets }
+            if reconnect { current.live.speakerMuted = muted }
+            roster.devices[current.id] = current
+            adoptMe(current, initial: true)
             becameLive()
-        case .ack, .pong:
-            break
+        case let .ack(id):
+            if id == targetAck { targetAck = nil }
+            if id == listenAck { listenAck = nil; listenPending = false }
+        case .pong: break
         case let .error(err):
+            if let id = err.replyTo {
+                if id == targetAck {
+                    targetAck = nil
+                    talkActive = false
+                    replyHeld = false
+                    micChanged()
+                }
+                if id == listenAck { listenAck = nil; listenPending = false }
+            }
             log.error("server error \(err.code): \(err.message ?? "")")
             if err.code != "not_admin" { toast = err.message ?? err.code }
-        case let .deviceUpsert(d):
+        case var .deviceUpsert(d):
+            if d.id == myId, let old = me {
+                if old.groupId == d.groupId && old.isAdmin == d.isAdmin && old.canTalkGroupIds == d.canTalkGroupIds {
+                    if targetAck != nil { d.live.talkTargets = talkTargets }
+                    if listenPending { d.listenGroupIds = old.listenGroupIds }
+                } else {
+                    targetAck = nil
+                    listenPending = false
+                    if talkActive || replyHeld {
+                        talkActive = false
+                        replyHeld = false
+                        micChanged()
+                    }
+                }
+            }
             roster.devices[d.id] = d
             if d.id == myId { adoptMe(d, initial: false) }
             applyRouting()
@@ -566,6 +637,7 @@ final class SessionCoordinator: ObservableObject {
         }
         if d.adminMuted {
             talkActive = false
+            replyHeld = false
             call.setMuted(true)
         }
         micChanged(sendState: false)
@@ -587,12 +659,12 @@ final class SessionCoordinator: ObservableObject {
     }
 
     private func connectRoomIfNeeded() {
-        guard !connectingRoom, room.connection == .disconnected, let token = livekitToken,
+        guard phase == .onLine, link == .live, roomTask == nil, room.connection == .disconnected, let token = livekitToken,
               let saved = storage.savedServer, let pin = storage.pin(for: saved.serverId) else { return }
-        connectingRoom = true
-        Task {
+        roomTask = Task {
             do {
                 let port = try await proxy.start(host: saved.address.host, port: saved.address.port, pin: pin)
+                try Task.checkCancellation()
                 let path = livekitPath.hasPrefix("/") ? livekitPath : "/" + livekitPath
                 var url = "ws://127.0.0.1:\(port)\(path)"
                 #if DEBUG && targetEnvironment(simulator)
@@ -600,12 +672,14 @@ final class SessionCoordinator: ObservableObject {
                 if let direct = ProcessInfo.processInfo.environment["PL_DIRECT_LK"] { url = direct }
                 #endif
                 try await room.connect(url: url, token: token, myId: myId)
-                connectingRoom = false
+                guard !Task.isCancelled else { return }
+                roomTask = nil
                 roomRetryAttempt = 0
                 call.reportConnected()
                 room.setMicLive(micLive)
                 applyRouting()
             } catch {
+                guard !Task.isCancelled else { return }
                 log.error("livekit connect failed: \(error.localizedDescription)")
                 // The control link may stay up while the room fails: retry on our own, and ask
                 // for a fresh token in case the old one expired.
@@ -614,7 +688,8 @@ final class SessionCoordinator: ObservableObject {
                 roomRetryAttempt += 1
                 if link == .live { socket?.send(.tokenRefresh) }
                 try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-                connectingRoom = false
+                guard !Task.isCancelled else { return }
+                roomTask = nil
                 if link == .live, phase == .onLine { connectRoomIfNeeded() }
             }
         }
@@ -634,15 +709,8 @@ final class SessionCoordinator: ObservableObject {
     }
 
     private func kicked(message: String) {
-        sessionTask?.cancel()
-        socket?.close()
+        leave()
         storage.deviceToken = nil
-        Task {
-            await room.disconnect()
-            await call.end()
-        }
-        remote.disable()
-        statusTimer?.invalidate()
         me = nil
         roster = Roster()
         messages = []
@@ -664,7 +732,11 @@ final class SessionCoordinator: ObservableObject {
     }
 
     private func sendState(_ s: StateSet) {
-        socket?.send(.stateSet(s))
+        // Keep the most recent local route through earlier echoes, including the upsert
+        // immediately following welcome. The server sends its upsert before the acknowledgement.
+        let id = socket?.send(.stateSet(s), withId: s.talkTargets != nil || s.listenGroupIds != nil)
+        if s.talkTargets != nil { targetAck = id }
+        if s.listenGroupIds != nil { listenAck = id; listenPending = true }
     }
 
     private func micChanged(sendState send: Bool = true) {
@@ -737,6 +809,64 @@ final class SessionCoordinator: ObservableObject {
         talkTargets = t
         sendState(StateSet(talkTargets: t))
         applyRouting()
+    }
+
+    // MARK: Producer controls (admin): one press talks straight to everyone, a group or one person
+
+    /// Is my voice going to all of these targets right now?
+    func isTalking(to t: [TargetRef]) -> Bool {
+        micLive && !replyHeld && !t.isEmpty && t.allSatisfy(talkTargets.contains)
+    }
+
+    /// Same rules as the web producer console: in hold mode the mic is live to `t` while held;
+    /// in tap mode a tap adds `t` to what is live (or starts talking to it), and tapping a live
+    /// target again drops it (the mic goes off when nothing is left).
+    func directTalk(_ t: [TargetRef], active: Bool) {
+        guard !adminMuted, !t.isEmpty else { return }
+        if replyHeld { replyReleased() }
+        if talkMode == .ptt {
+            if active { setTargets(t, live: true) } else if talkActive { talkReleased() }
+            return
+        }
+        guard active else { return }
+        if !micLive { return setTargets(t, live: true) }
+        if isTalking(to: t) {
+            let rest = talkTargets.filter { !t.contains($0) }
+            if rest.isEmpty { talkReleased() } else { setTargets(rest, live: nil) }
+        } else {
+            var merged = talkTargets
+            for x in t where !merged.contains(x) { merged.append(x) }
+            setTargets(merged, live: nil)
+        }
+    }
+
+    /// Change where my voice goes (and optionally go live) in one state update, so the
+    /// listener permissions are set before the mic opens.
+    private func setTargets(_ t: [TargetRef], live: Bool?) {
+        talkTargets = t
+        applyRouting()
+        if live == true {
+            UIImpactFeedbackGenerator(style: .heavy).impactOccurred()
+            if micMuted { applyHardMute(false, fromCallKit: false) }
+            talkActive = true
+        } else if live == false {
+            talkActive = false
+        }
+        room.setMicLive(micLive)
+        sendState(StateSet(talkTargets: t, micLive: micLive))
+        reportStatus()
+    }
+
+    /// Everyone online except me, grouped by home group order then name (producer person list).
+    var otherDevices: [Device] {
+        let order = Dictionary(uniqueKeysWithValues: roster.sortedGroups.enumerated().map { ($1.id, $0) })
+        return roster.devices.values
+            .filter { $0.id != myId }
+            .sorted {
+                if $0.live.online != $1.live.online { return $0.live.online }
+                let a = order[$0.groupId] ?? .max, b = order[$1.groupId] ?? .max
+                return a != b ? a < b : $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending
+            }
     }
 
     func toggleListen(group id: String) {
@@ -919,17 +1049,32 @@ final class SessionCoordinator: ObservableObject {
 
     /// Leave the line but keep the pairing (next launch / Rejoin is code-free).
     func leave() {
-        sessionTask?.cancel()
+        guard phase == .onLine else { return }
+        storage.leftSession = true
+        phase = storage.savedServer != nil && storage.deviceToken != nil ? .offLine : .discovering
+        let pendingRoom = roomTask
+        pendingRoom?.cancel()
+        roomTask = nil
+        let pendingSession = sessionTask
+        pendingSession?.cancel()
         socket?.close()
+        socket = nil
         statusTimer?.invalidate()
+        remote.disable()
         talkActive = false
         replyHeld = false
-        Task {
+        room.setMicLive(false)
+        clearMessageUI()
+        if #available(iOS 16.2, *) { (liveActivity as? LiveActivityController)?.end() }
+        let previousTeardown = teardown
+        teardown = Task {
+            await previousTeardown?.value
+            await pendingSession?.value
+            await pendingRoom?.value
             await room.disconnect()
             await call.end()
+            proxy.stop()
         }
-        remote.disable()
-        phase = storage.savedServer != nil && storage.deviceToken != nil ? .offLine : .discovering
     }
 
     func rejoin() { startSession(initial: nil) }
@@ -970,7 +1115,7 @@ final class SessionCoordinator: ObservableObject {
         let attrs = PartyLineActivityAttributes(serverName: serverName, groupName: myGroup?.name ?? me.groupId,
                                                 groupColor: myGroup?.color)
         let link: PartyLineActivityAttributes.ContentState.Link = switch self.link {
-        case .live: .live
+        case .live: room.isConnected && !onHold ? .live : .reconnecting
         case .connecting: .connecting
         case .reconnecting: .reconnecting
         case .serverOffline: .offline

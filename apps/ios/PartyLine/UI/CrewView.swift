@@ -15,10 +15,18 @@ struct CrewView: View {
             } else {
                 banners
                 talkingNow
-                if session.talkableGroups.count > 1 { targetPicker }
-                TalkModeSwitch()
-                Spacer(minLength: 0)
-                TalkButton()
+                if isProducer {
+                    // admins get the producer panel: one press talks to everyone, a group or a person
+                    ProducerPanel()
+                    TalkModeSwitch()
+                    voiceGoesTo
+                    TalkButton(compact: true)
+                } else {
+                    if session.talkableGroups.count > 1 { targetPicker }
+                    TalkModeSwitch()
+                    Spacer(minLength: 0)
+                    TalkButton()
+                }
                 controls
                 MessagesButton()
             }
@@ -41,6 +49,20 @@ struct CrewView: View {
         .sheet(isPresented: $showSettings) { SettingsView() }
     }
 
+    private var isProducer: Bool { session.me?.isAdmin == true }
+
+    private var voiceGoesTo: some View {
+        let t = session.talkTargets
+        return HStack(spacing: 6) {
+            Image(systemName: "mic").font(.caption)
+            Text("Talk button goes to: " + (t.isEmpty ? "nobody" : t.map(session.describe).joined(separator: ", ")))
+                .font(.caption).lineLimit(1)
+            Spacer()
+        }
+        .foregroundStyle(.secondary)
+        .accessibilityIdentifier("voice-goes-to")
+    }
+
     private var header: some View {
         HStack(alignment: .top) {
             VStack(alignment: .leading, spacing: 2) {
@@ -54,9 +76,22 @@ struct CrewView: View {
             Spacer()
             VStack(alignment: .trailing, spacing: 8) {
                 LinkBadge(link: session.link, offLine: session.phase == .offLine, rtc: session.room.isConnected)
-                Button { showSettings = true } label: { Image(systemName: "gearshape").font(.title2) }
+                HStack(spacing: 10) {
+                    if session.phase == .onLine {
+                        Button(role: .destructive) { session.leave() } label: {
+                            Label("Leave", systemImage: "phone.down.fill")
+                                .font(.subheadline.weight(.semibold))
+                                .frame(minHeight: 44)
+                        }
+                        .accessibilityLabel("Leave session")
+                        .accessibilityIdentifier("leave-session")
+                    }
+                    Button { showSettings = true } label: {
+                        Image(systemName: "gearshape").font(.title2).frame(width: 44, height: 44)
+                    }
                     .accessibilityLabel("Settings")
                     .accessibilityIdentifier("settings-button")
+                }
             }
         }
         .padding(.top, 8)
@@ -152,6 +187,8 @@ struct CrewView: View {
 /// Big thumb-sized talk button. Hold in PTT mode, tap in latch mode (IOS.md behavior 2).
 struct TalkButton: View {
     @EnvironmentObject var session: SessionCoordinator
+    /// shorter, for the producer screen where the panel above needs the room
+    var compact = false
     @State private var pressing = false
 
     var body: some View {
@@ -167,13 +204,13 @@ struct TalkButton: View {
             .overlay {
                 VStack(spacing: 6) {
                     Image(systemName: session.adminMuted ? "lock.fill" : (live ? "mic.fill" : "mic"))
-                        .font(.system(size: 40, weight: .bold))
-                    Text(title).font(.system(size: 26, weight: .heavy))
+                        .font(.system(size: compact ? 28 : 40, weight: .bold))
+                    Text(title).font(.system(size: compact ? 22 : 26, weight: .heavy))
                 }
                 .foregroundStyle(.white)
             }
             .frame(maxWidth: .infinity)
-            .frame(height: 220)
+            .frame(height: compact ? 104 : 220)
             .scaleEffect(pressing ? 0.97 : 1)
             .animation(.easeOut(duration: 0.08), value: pressing)
             .contentShape(Rectangle())
@@ -190,6 +227,10 @@ struct TalkButton: View {
                         if session.talkMode == .ptt { session.talkReleased() }
                     }
             )
+            .onDisappear {
+                if pressing && session.talkMode == .ptt { session.talkReleased() }
+                pressing = false
+            }
             .accessibilityElement()
             .accessibilityLabel(title)
             .accessibilityAddTraits(.isButton)
@@ -350,5 +391,139 @@ extension Color {
         if s.hasPrefix("#") { s.removeFirst() }
         guard s.count == 6, let v = UInt32(s, radix: 16) else { return nil }
         self.init(red: Double((v >> 16) & 0xFF) / 255, green: Double((v >> 8) & 0xFF) / 255, blue: Double(v & 0xFF) / 255)
+    }
+}
+
+// MARK: - Producer panel
+
+/// Producer (admin) controls on the phone, matching the desktop console: Talk to all, a Talk and
+/// Listen button per group, and a Talk button per person. Hold mode: talk while held. Tap mode:
+/// tap to add a target to what's live, tap again to drop it.
+struct ProducerPanel: View {
+    @EnvironmentObject var session: SessionCoordinator
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 10) {
+                DirectTalkButton(targets: session.talkableGroups.map { Target.group($0.id) },
+                                 title: "Talk to all", icon: "megaphone.fill", large: true)
+                    .accessibilityIdentifier("talk-all")
+
+                sectionTitle("Groups")
+                ForEach(session.talkableGroups) { g in groupRow(g) }
+
+                sectionTitle("People")
+                let people = session.otherDevices
+                if people.isEmpty {
+                    Text("Nobody else has joined yet").font(.callout).foregroundStyle(.secondary)
+                }
+                ForEach(people) { d in personRow(d) }
+            }
+            .padding(.vertical, 4)
+        }
+        .frame(maxHeight: .infinity)
+        .accessibilityIdentifier("producer-panel")
+    }
+
+    private func sectionTitle(_ t: String) -> some View {
+        Text(t.uppercased()).font(.caption.weight(.bold)).foregroundStyle(.secondary).padding(.top, 6)
+    }
+
+    private func groupRow(_ g: TalkGroup) -> some View {
+        let online = session.roster.devices.values.filter { $0.groupId == g.id && $0.live.online }.count
+        let listening = session.me?.listenGroupIds.contains(g.id) == true
+        return HStack(spacing: 10) {
+            Circle().fill(Color(hex: g.color) ?? .gray).frame(width: 10, height: 10)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(g.name).font(.body.weight(.semibold)).lineLimit(1)
+                Text("\(online) online").font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 4)
+            Button { session.toggleListen(group: g.id) } label: {
+                Label(listening ? "Listen" : "Off", systemImage: listening ? "headphones" : "speaker.slash")
+                    .font(.subheadline.weight(.semibold))
+                    .frame(minWidth: 84, minHeight: 40)
+                    .background(RoundedRectangle(cornerRadius: 10).fill(listening ? Color.green.opacity(0.75) : Color(.tertiarySystemFill)))
+            }
+            .foregroundStyle(listening ? .white : .secondary)
+            .accessibilityLabel("Listen to \(g.name)")
+            .accessibilityValue(listening ? "On" : "Off")
+            DirectTalkButton(targets: [Target.group(g.id)], title: "Talk", icon: "mic.fill")
+                .accessibilityLabel("Talk to \(g.name)")
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func personRow(_ d: Device) -> some View {
+        let speaking = d.live.micLive && (d.live.speaking || session.room.speakingIds.contains(d.id))
+        let color = Color(hex: session.roster.group(d.groupId)?.color) ?? .gray
+        return HStack(spacing: 10) {
+            Text(initials(d.displayName))
+                .font(.caption.weight(.bold))
+                .frame(width: 36, height: 36)
+                .background(Circle().fill(color.opacity(0.25)))
+                .foregroundStyle(color)
+                .overlay(Circle().strokeBorder(speaking ? Color.green : (d.live.micLive ? Color.orange : .clear), lineWidth: 2.5))
+            VStack(alignment: .leading, spacing: 1) {
+                Text(d.displayName).font(.body.weight(.semibold)).lineLimit(1)
+                Text((session.roster.group(d.groupId)?.name ?? d.groupId) + (d.live.online ? (speaking ? " · talking" : "") : " · offline"))
+                    .font(.caption).foregroundStyle(speaking ? .green : .secondary).lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            DirectTalkButton(targets: [Target.device(d.id)], title: "Talk", icon: "mic.fill", disabled: !d.live.online)
+                .accessibilityLabel("Talk to \(d.displayName) only")
+        }
+        .opacity(d.live.online ? 1 : 0.5)
+        .padding(.vertical, 2)
+    }
+
+    private func initials(_ name: String) -> String {
+        let parts = name.split(separator: " ").prefix(2)
+        return parts.map { String($0.prefix(1)) }.joined().uppercased()
+    }
+}
+
+/// A talk button bound to fixed targets. Hold mode reports press/release (works inside a
+/// ScrollView, unlike a zero-distance drag); tap mode toggles on tap.
+struct DirectTalkButton: View {
+    @EnvironmentObject var session: SessionCoordinator
+    let targets: [TargetRef]
+    let title: String
+    let icon: String
+    var large = false
+    var disabled = false
+
+    var body: some View {
+        let on = session.isTalking(to: targets)
+        let locked = disabled || session.adminMuted || session.phase != .onLine || targets.isEmpty
+        Button {
+            if session.talkMode == .latch { session.directTalk(targets, active: true) }
+        } label: {
+            Label(on && large ? "Live to all" : title, systemImage: icon)
+                .font(large ? .title3.weight(.bold) : .subheadline.weight(.semibold))
+                .frame(maxWidth: large ? .infinity : nil)
+                .frame(minWidth: 84, minHeight: large ? 54 : 40)
+        }
+        .buttonStyle(TalkPressStyle(on: on) { pressed in
+            if session.talkMode == .ptt { session.directTalk(targets, active: pressed) }
+        })
+        .disabled(locked)
+        .opacity(locked ? 0.45 : 1)
+        .accessibilityValue(on ? "Live" : "")
+    }
+}
+
+private struct TalkPressStyle: ButtonStyle {
+    var on: Bool
+    var pressed: (Bool) -> Void
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundStyle(on ? Color.white : Color.primary)
+            .background(RoundedRectangle(cornerRadius: 10).fill(on ? Color.red : Color(.tertiarySystemFill)))
+            .scaleEffect(configuration.isPressed ? 0.96 : 1)
+            .animation(.easeOut(duration: 0.08), value: configuration.isPressed)
+            .onChange(of: configuration.isPressed) { p in pressed(p) }
+            .onDisappear { if configuration.isPressed { pressed(false) } }
     }
 }

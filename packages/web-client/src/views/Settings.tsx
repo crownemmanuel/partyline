@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import type { TalkMode } from "@partyline/protocol";
-import { inboundPackets, isTauri, invoke, leave, selectMe, send, setHeadsetButton, setTalkMode, switchDevice, useStore } from "../lib/session";
+import { inboundPackets, isTauri, invoke, leave, selectMe, send, setHeadsetButton, setIsolationStrength, setTalkMode, switchDevice, useStore } from "../lib/session";
 import { headsetSupported } from "../lib/headset";
 import { prefs, savePrefs } from "../lib/identity";
 import { Sheet } from "../components/Sheet";
@@ -73,6 +73,27 @@ export function SettingsSheet({ onClose }: { onClose(): void }) {
             ))}
           </select>
         </Row>
+        {isTauri() && (
+          <label className="flex flex-col gap-1.5">
+            <span className="text-sm text-slate-400">Voice isolation strength</span>
+            <select
+              className="w-full"
+              value={p.isolationStrength}
+              onChange={(e) => {
+                const strength = e.target.value === "gentle" ? "gentle" : "full";
+                setIsolationStrength(strength);
+                setP({ ...p, isolationStrength: strength });
+              }}
+            >
+              <option value="full">Full (default)</option>
+              <option value="gentle">Gentle</option>
+            </select>
+            <span className="text-xs text-slate-400">
+              {s.noise === "basic" ? "Basic noise reduction is active. Strength applies when full voice isolation is available."
+                : "When voice isolation is on, Gentle keeps more of the room sound."}
+            </span>
+          </label>
+        )}
         {outputs.length > 0 && (
           <Row label="Speaker / headset">
             <select

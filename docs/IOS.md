@@ -24,7 +24,7 @@ phone that stays on the line for 8 hours in a pocket, screen locked, headset on.
 |---|---|
 | `Discovery/BonjourBrowser.swift` | `NWBrowser(for: .bonjour(type: "_partyline._tcp", domain: nil))`, parse TXT (`id`, `name`, `fp`), resolve to host:port, publish a list of servers |
 | `Net/ServerClient.swift` | REST (`/api/info`, `/api/join`, `/api/session`, `/api/messages`) with a `URLSessionDelegate` that **pins** the cert sha256 to the saved fingerprint for that `serverId` (TOFU prompt on first connect) |
-| `Net/ControlSocket.swift` | `/api/ws`: auth, envelope coding, ping every 15 s, reconnect with backoff, publishes `welcome`/`device.upsert`/… as `AsyncStream` |
+| `Net/ControlSocket.swift` | `/api/ws`: auth, envelope coding, ping every 5 s, reconnect with backoff, publishes `welcome`/`device.upsert`/… as `AsyncStream` |
 | `Model/Roster.swift` | `Device`, `Group`, `Settings`, `Message` Codable types exactly per PROTOCOL §3.4; `RoutingEngine` implementing §5.1 |
 | `Audio/AudioSessionController.swift` | `AVAudioSession` category `.playAndRecord`, mode `.voiceChat`, options `[.allowBluetooth, .allowBluetoothA2DP, .defaultToSpeaker off]`; route change + interruption handling; reports `outputRoute`/`headset` |
 | `Audio/RoomController.swift` | LiveKit `Room` connect to `wss://host:8443/rtc`, publish mic once (muted), `setTrackSubscriptionPermissions`, enable/disable remote tracks + volume per routing, speaking detection → `status` |

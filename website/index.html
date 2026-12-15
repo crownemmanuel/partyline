@@ -56,7 +56,7 @@
           "Producer can talk to everyone, a group, or one person",
           "Reply to producer privately",
           "Push-to-talk or latched open mic",
-          "Keeps working with the phone screen locked (CallKit on iPhone, call-style service on Android)",
+          "Keeps working with the phone screen locked (background audio on iPhone, call-style service on Android)",
           "Headset button push-to-talk",
           "Join with a 6-digit code or QR code; devices are remembered",
           "Text messages, quick replies and attention buzz",
@@ -245,7 +245,7 @@
         <div class="feature-copy">
           <p class="kicker">In the pocket</p>
           <h2>Built for a whole shift with the screen off.</h2>
-          <p>On iPhone PartyLine uses CallKit, on Android a call‑style foreground service, so the system treats it like a phone call that never drops. Mute from the lock screen, or use the headset button as push‑to‑talk.</p>
+          <p>The iPhone app keeps audio running in the background. Android uses an ongoing call service. Mute from the lock screen, or use the headset button as push‑to‑talk.</p>
           <ul class="ticks">
             <li>Keeps running with the phone locked</li>
             <li>Headset button: latch or push‑to‑talk</li>
@@ -373,7 +373,7 @@
         <div class="phones-note">
           <div>
             <h3>iPhone &amp; Android</h3>
-            <p>Crew phones join the host as clients. The Android app can be installed straight from the host (it serves the APK on your network). The iPhone app currently builds from source with Xcode; see the repository for instructions. Any phone can also join instantly from its browser.</p>
+            <p>Crew phones join the host as clients. The Android app can be installed straight from the host (it serves the APK on your network). On iPhone, use the TestFlight link from your producer if available. Any phone can also join instantly from its browser.</p>
           </div>
           <a class="btn btn-ghost" href="https://github.com/crownemmanuel/partyline">View source on GitHub</a>
         </div>
@@ -421,7 +421,7 @@
           </details>
           <details>
             <summary>Will it keep working when my phone is locked?</summary>
-            <p>Yes, in the iPhone and Android apps. PartyLine runs as an ongoing call (CallKit on iPhone, a call-style foreground service on Android), so it keeps working for a whole shift. Browsers can&#x27;t guarantee this, so anyone who pockets their phone should use the app.</p>
+            <p>Yes, in the iPhone and Android apps. PartyLine runs as an ongoing call (background audio on iPhone, a call-style foreground service on Android), so it keeps working for a whole shift. Browsers can&#x27;t guarantee this, so anyone who pockets their phone should use the app.</p>
           </details>
           <details>
             <summary>Can the producer talk to just one person?</summary>
@@ -519,7 +519,7 @@
       "name": "Will it keep working when my phone is locked?",
       "acceptedAnswer": {
         "@type": "Answer",
-        "text": "Yes, in the iPhone and Android apps. PartyLine runs as an ongoing call (CallKit on iPhone, a call-style foreground service on Android), so it keeps working for a whole shift. Browsers can't guarantee this, so anyone who pockets their phone should use the app."
+        "text": "Yes, in the iPhone and Android apps. PartyLine runs as an ongoing call (background audio on iPhone, a call-style foreground service on Android), so it keeps working for a whole shift. Browsers can't guarantee this, so anyone who pockets their phone should use the app."
       }
     },
     {

@@ -65,10 +65,11 @@ export interface Prefs {
   outputDeviceId: string | null;
   /** on-device voice isolation (DeepFilterNet3); on unless the user turns it off */
   noiseFilter: boolean;
+  isolationStrength: "full" | "gentle";
   /** headset / lock-screen play-pause toggles the mic */
   headsetButton: boolean;
   /** "Add to Home Screen" tip dismissed */
   homeTipDismissed: boolean;
 }
-export const prefs = (): Prefs => ({ tts: false, inputDeviceId: null, outputDeviceId: null, noiseFilter: true, headsetButton: true, homeTipDismissed: false, ...get<Partial<Prefs>>(K.prefs, {}) });
+export const prefs = (): Prefs => ({ tts: false, inputDeviceId: null, outputDeviceId: null, noiseFilter: true, isolationStrength: "full", headsetButton: true, homeTipDismissed: false, ...get<Partial<Prefs>>(K.prefs, {}) });
 export const savePrefs = (p: Partial<Prefs>) => set(K.prefs, { ...prefs(), ...p });

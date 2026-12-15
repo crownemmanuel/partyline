@@ -59,7 +59,7 @@ fun PartyLineRoot(
                     onBattery = onRequestBatteryExemption,
                 )
                 live != null && s != null -> CrewScreen(
-                    state = live, session = s, onSettings = { showSettings = true }, onFixBattery = onRequestBatteryExemption,
+                    state = live, session = s, onSettings = { showSettings = true }, onLeave = vm::leave, onFixBattery = onRequestBatteryExemption,
                 )
                 ui.stage == Stage.CONNECTING -> Connecting(ui.savedServer?.name ?: "")
                 ui.candidate != null && ui.trustedServerId != null -> JoinScreen(ui, vm)

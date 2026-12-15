@@ -92,6 +92,7 @@ class IntercomSession(
     private var localTalkTargets: List<String>? = null
     private var savedTalkTargets: List<String>? = null
     private var restoreTargetsId: String? = null
+    private var listenId: String? = null
 
     private val localMute = mutableMapOf<String, Boolean>()
     private val localVolume = mutableMapOf<String, Double>()
@@ -178,10 +179,24 @@ class IntercomSession(
         when (e) {
             is ServerEvent.WelcomeEvent -> onWelcome(e)
             is ServerEvent.DeviceUpsert -> {
-                val d = e.device
+                val old = _state.value.me
+                var d = e.device
+                if (old != null && d.id == old.id) {
+                    if (old.groupId != d.groupId || old.isAdmin != d.isAdmin || old.canTalkGroupIds != d.canTalkGroupIds) {
+                        if (_state.value.micLive) setMic(false)
+                        _state.update { it.copy(replyHeld = false) }
+                        localTalkTargets = null
+                        restoreTargetsId = null
+                        listenId = null
+                    } else {
+                        // An earlier echo must not reroute a newer press before its acknowledgement.
+                        if (localTalkTargets != null) d = d.copy(live = d.live.copy(talkTargets = localTalkTargets!!))
+                        if (listenId != null) d = d.copy(listenGroupIds = old.listenGroupIds)
+                    }
+                }
                 val wasAdminMuted = _state.value.adminMuted
                 _state.update { it.copy(roster = it.roster + (d.id to d)) }
-                if (d.id == _state.value.myId) onMyDeviceChanged(wasAdminMuted)
+                if (d.id == _state.value.myId) onMyDeviceChanged(wasAdminMuted, old?.forcedTalkMode)
                 recomputeRouting()
             }
             is ServerEvent.DeviceRemovedEvent -> {
@@ -204,9 +219,17 @@ class IntercomSession(
             }
             is ServerEvent.KickedEvent -> end(EndReason.KICKED)
             is ServerEvent.ShutdownEvent -> socket.reconnectAfter(e.reconnectAfterMs)
-            is ServerEvent.Ack -> if (e.replyTo == restoreTargetsId) clearTargetOverride()
+            is ServerEvent.Ack -> {
+                if (e.replyTo == listenId) listenId = null
+                if (e.replyTo == restoreTargetsId && !_state.value.replyHeld) clearTargetOverride()
+            }
             is ServerEvent.Error -> {
-                if (e.replyTo != null && e.replyTo == restoreTargetsId) clearTargetOverride()
+                if (e.replyTo != null && e.replyTo == listenId) listenId = null
+                if (e.replyTo != null && e.replyTo == restoreTargetsId) {
+                    setMic(false)
+                    _state.update { it.copy(replyHeld = false, notice = e.message) }
+                    clearTargetOverride()
+                }
                 // Renewal (~26 months) or a SAN/IP change: stop retrying and let the UI ask again (§ proposed 4).
                 if (e.code == "pin_mismatch") end(EndReason.CERT_CHANGED)
                 else Log.w(TAG, "server error ${e.code}: ${e.message}")
@@ -218,10 +241,27 @@ class IntercomSession(
     private fun onWelcome(e: ServerEvent.WelcomeEvent) {
         val w = e.welcome
         welcomeCount++
-        val roster = (w.devices + w.me).associateBy { it.id }
+        val roster = (w.devices + w.me).associateBy { it.id }.toMutableMap()
+        val previous = _state.value
+        val old = previous.me
+        val targets = localTalkTargets ?: previous.myTargets
+        val sameAssignment = welcomeCount > 1 && old != null && old.id == w.me.id &&
+            old.groupId == w.me.groupId && old.isAdmin == w.me.isAdmin && old.canTalkGroupIds == w.me.canTalkGroupIds
+        val restore = sameAssignment && RoutingEngine.canRestoreTargets(w.me, targets, roster, w.groups)
+        if (!restore || w.me.adminMuted || (w.me.forcedTalkMode == TalkMode.PTT && old?.forcedTalkMode != TalkMode.PTT)) {
+            setMic(false, send = false)
+            _state.update { it.copy(replyHeld = false) }
+            savedTalkTargets = null
+        }
+        // Listen groups persist on the host. Only replay a change still awaiting acknowledgement.
+        val listen = old?.listenGroupIds?.takeIf { sameAssignment && listenId != null && it.all { id -> w.groups.any { g -> g.id == id } } }
+        localTalkTargets = targets.takeIf { restore }
+        restoreTargetsId = if (restore) socket.nextId() else null
+        listenId = if (listen != null) restoreTargetsId ?: socket.nextId() else null
+        roster[w.me.id] = w.me.copy(listenGroupIds = listen ?: w.me.listenGroupIds,
+            live = w.me.live.copy(talkTargets = localTalkTargets ?: w.me.live.talkTargets))
         val known = _state.value.messages.map { it.id }.toSet()
         val first = welcomeCount == 1 && _state.value.messages.isEmpty()
-        localTalkTargets = null
         _state.update { s ->
             s.copy(
                 myId = w.me.id,
@@ -245,7 +285,8 @@ class IntercomSession(
         // The server's copy of my live state is reset on reconnect; re-assert ours (§6.2).
         val micLive = s.micLive && s.canTalk
         if (!micLive && s.micLive) setMic(false, send = false)
-        send("state.set", StateSet(talkMode = mode, micLive = micLive, speakerMuted = s.speakerMuted))
+        send("state.set", StateSet(talkTargets = localTalkTargets, listenGroupIds = listen,
+            talkMode = mode, micLive = micLive, speakerMuted = s.speakerMuted), restoreTargetsId ?: listenId)
         recomputeRouting()
         // A fresh welcome carries a fresh token: try at once (failures keep counting).
         rtcRetry.cancel()
@@ -255,11 +296,11 @@ class IntercomSession(
         reportStatus(force = true)
     }
 
-    private fun onMyDeviceChanged(wasAdminMuted: Boolean) {
+    private fun onMyDeviceChanged(wasAdminMuted: Boolean, oldForcedMode: TalkMode?) {
         val s = _state.value
         if (s.adminMuted && s.micLive) setMic(false)
         if (s.adminMuted != wasAdminMuted) cues.message()
-        if (s.forcedPtt && s.talkMode == TalkMode.PTT && s.micLive && !s.replyHeld) setMic(false)
+        if (oldForcedMode != TalkMode.PTT && s.me?.forcedTalkMode == TalkMode.PTT && s.micLive && !s.replyHeld) setMic(false)
         if (localTalkTargets != null && restoreTargetsId == null && !s.replyHeld) localTalkTargets = null
     }
 
@@ -493,14 +534,14 @@ class IntercomSession(
             _state.update { it.copy(notice = "No producer online") }
             return false
         }
-        savedTalkTargets = s.me?.live?.talkTargets ?: emptyList()
+        savedTalkTargets = localTalkTargets ?: s.myTargets
         localTalkTargets = listOf(target)
-        restoreTargetsId = null
+        restoreTargetsId = socket.nextId()
         _state.update { it.copy(replyHeld = true) }
         recomputeRouting()
         room.setMicLive(true)
         _state.update { it.copy(micLive = true) }
-        send("state.set", StateSet(talkTargets = listOf(target), micLive = true))
+        send("state.set", StateSet(talkTargets = listOf(target), micLive = true), restoreTargetsId)
         reportStatus()
         return true
     }
@@ -516,6 +557,62 @@ class IntercomSession(
         send("state.set", StateSet(talkTargets = restore, micLive = false), id)
         recomputeRouting()
         reportStatus()
+    }
+
+    // ---------------------------------------------------------------- producer controls (admin)
+
+    /**
+     * One press talks straight to everyone, a group or one person; same rules as the web console.
+     * Hold mode: live to [t] while held. Tap mode: a tap adds [t] to what is live (or starts
+     * talking to it); tapping a live target again drops it, and the mic goes off when none is left.
+     */
+    fun directTalk(t: List<String>, active: Boolean) {
+        var s = _state.value
+        if (s.adminMuted || t.isEmpty()) return
+        if (s.replyHeld) { replyReleased(); s = _state.value }
+        if (s.talkMode == TalkMode.PTT) {
+            if (active) setTargets(t, live = true) else setMic(false)
+            return
+        }
+        if (!active) return
+        when {
+            !s.micLive -> setTargets(t, live = true)
+            s.isTalkingTo(t) -> {
+                val rest = s.myTargets.filter { it !in t }
+                if (rest.isEmpty()) setMic(false) else setTargets(rest, live = null)
+            }
+            else -> setTargets((s.myTargets + t).distinct(), live = null)
+        }
+    }
+
+    /** New talk targets (and optionally mic on) in one state.set, permissions before the mic opens. */
+    private fun setTargets(t: List<String>, live: Boolean?) {
+        if (live == true && _state.value.hardMuted) setHardMute(false)
+        restoreTargetsId = socket.nextId()
+        savedTalkTargets = null
+        localTalkTargets = t
+        _state.update { st ->
+            val m = st.me ?: return@update st
+            val mic = when (live) { null -> st.micLive; true -> st.canTalk; false -> false }
+            st.copy(roster = st.roster + (m.id to m.copy(live = m.live.copy(talkTargets = t))), micLive = mic)
+        }
+        recomputeRouting()
+        val mic = _state.value.micLive
+        room.setMicLive(mic)
+        send("state.set", StateSet(talkTargets = t, micLive = mic), restoreTargetsId)
+        reportStatus()
+    }
+
+    /** Producer: which groups I hear. */
+    fun toggleListen(groupId: String) {
+        _state.update { st ->
+            val m = st.me ?: return@update st
+            val l = if (groupId in m.listenGroupIds) m.listenGroupIds - groupId else m.listenGroupIds + groupId
+            st.copy(roster = st.roster + (m.id to m.copy(listenGroupIds = l)))
+        }
+        listenId = socket.nextId()
+        _state.value.me?.let { send("state.set", StateSet(listenGroupIds = it.listenGroupIds), listenId) }
+        recomputeRouting()
     }
 
     private fun clearTargetOverride() {

@@ -20,10 +20,12 @@ export class Control {
   private pingTimer = 0;
   private lastPong = 0;
   private retryTimer = 0;
+  private authTimer = 0;
   private stopped = false;
   private authed = false;
 
-  constructor(private token: string, private h: ControlHandlers) {}
+  /** `auth` is `{ deviceToken }` for a device, `{ remoteToken }` for a remote control (§3.6). */
+  constructor(private auth: { deviceToken?: string; remoteToken?: string }, private h: ControlHandlers) {}
 
   start() {
     this.stopped = false;
@@ -32,9 +34,7 @@ export class Control {
   stop() {
     this.stopped = true;
     clearTimeout(this.retryTimer);
-    clearInterval(this.pingTimer);
-    this.ws?.close(1000, "leave");
-    this.ws = null;
+    this.resetSocket();
     this.h.onStatus("closed");
   }
   get isOpen() {
@@ -57,24 +57,44 @@ export class Control {
     });
   }
 
+  private resetSocket() {
+    clearTimeout(this.authTimer);
+    clearInterval(this.pingTimer);
+    this.authed = false;
+    const ws = this.ws;
+    this.ws = null;
+    ws?.close();
+    for (const p of this.pending.values()) {
+      clearTimeout(p.t);
+      p.rej(Object.assign(new Error("Disconnected"), { code: "offline" }));
+    }
+    this.pending.clear();
+  }
+
   private open() {
     clearTimeout(this.retryTimer);
-    this.authed = false;
+    this.resetSocket();
     this.h.onStatus(this.attempt === 0 ? "connecting" : "reconnecting");
     const ws = new WebSocket(wsUrl("/api/ws"));
     this.ws = ws;
+    // A stalled handshake never starts the heartbeat. Bound it separately.
+    this.authTimer = window.setTimeout(() => this.scheduleRetry(), 8000);
     ws.onopen = () => {
-      ws.send(JSON.stringify({ type: "auth", payload: { deviceToken: this.token, appVersion: APP_VERSION } }));
+      if (ws !== this.ws) return;
+      ws.send(JSON.stringify({ type: "auth", payload: { ...this.auth, appVersion: APP_VERSION } }));
     };
     ws.onmessage = (ev) => {
+      if (ws !== this.ws || this.stopped) return;
       let m: ServerMessage;
       try {
         m = JSON.parse(ev.data);
       } catch {
         return;
       }
-      this.lastPong = Date.now();
+      // Incoming roster traffic can continue when our own uplink is dead.
+      if (m.type === "pong") this.lastPong = Date.now();
       if (m.type === "welcome") {
+        clearTimeout(this.authTimer);
         this.authed = true;
         this.attempt = 0;
         this.h.onStatus("open");
@@ -105,24 +125,24 @@ export class Control {
       } else if (m.type === "server.shutdown") {
         this.h.onMessage(m);
         this.attempt = 0;
-        ws.onclose = null;
-        ws.close();
         this.scheduleRetry(m.payload.reconnectAfterMs);
         return;
       }
       this.h.onMessage(m);
     };
-    ws.onclose = () => {
-      clearInterval(this.pingTimer);
-      for (const [, p] of this.pending) clearTimeout(p.t), p.rej(Object.assign(new Error("Disconnected"), { code: "offline" }));
-      this.pending.clear();
-      this.authed = false;
+    ws.onclose = (ev) => {
       if (this.ws !== ws) return;
+      if (ev.code === 4005 || ev.code === 4006) {
+        this.stop();
+        this.h.onFatal("replaced");
+        return;
+      }
       this.scheduleRetry();
     };
   }
 
   private scheduleRetry(ms?: number) {
+    this.resetSocket();
     if (this.stopped) return;
     const delay = ms ?? BACKOFF[Math.min(this.attempt, BACKOFF.length - 1)];
     this.attempt++;
@@ -134,17 +154,21 @@ export class Control {
     clearInterval(this.pingTimer);
     this.lastPong = Date.now();
     this.pingTimer = window.setInterval(() => {
-      if (Date.now() - this.lastPong > 30_000) {
-        this.ws?.close();
+      if (Date.now() - this.lastPong > 12_000) {
+        this.scheduleRetry();
         return;
       }
       this.ws?.readyState === WebSocket.OPEN && this.ws.send(JSON.stringify({ type: "ping", payload: {} }));
-    }, 15_000);
+    }, 5000);
+  }
+
+  reconnect() {
+    if (!this.stopped && this.isOpen) this.scheduleRetry(250);
   }
 
   /** Reconnect now (e.g. network came back / page visible again). */
   kick() {
     if (this.stopped) return;
-    if (!this.ws || this.ws.readyState > WebSocket.OPEN) this.open();
+    if (!this.ws || this.ws.readyState > WebSocket.OPEN || (this.authed && Date.now() - this.lastPong > 12_000)) this.open();
   }
 }

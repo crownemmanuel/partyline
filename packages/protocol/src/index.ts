@@ -163,8 +163,22 @@ export interface StatusPayload {
   outputRoute?: "headset" | "speaker" | "earpiece" | "bluetooth";
 }
 
+/** A remote's view of its device's local listening mix (§3.6): host-only playback state. */
+export interface RemoteMix {
+  solo: string[];
+  localMute: Record<string, boolean>;
+  localVolume: Record<string, number>;
+  groupVolume: Record<string, number>;
+}
+
+/** Relayed from a remote to the device it controls (§3.6). */
+export interface RemoteControlPayload extends StateSetPayload {
+  mix?: RemoteMix;
+}
+
 export interface ClientPayloads {
-  auth: { deviceToken: string; appVersion: string };
+  /** devices send deviceToken; a remote-control browser sends remoteToken instead (§3.6) */
+  auth: { deviceToken?: string; remoteToken?: string; appVersion: string };
   ping: Record<string, never>;
   "state.set": StateSetPayload;
   status: StatusPayload;
@@ -172,7 +186,13 @@ export interface ClientPayloads {
   "message.ack": { messageId: string };
   "signal.send": { to: TargetRef };
   "token.refresh": Record<string, never>;
+  /** remote only: drive the controlled device (state.set from a remote is relayed the same way) */
+  "remote.control": RemoteControlPayload;
+  /** device only: tell my remotes my local listening mix */
+  "remote.mix": RemoteMix;
   // admin only
+  /** get (or with rotate: replace) my remote-control link; answered with remote.link */
+  "admin.remote.link": { rotate?: boolean };
   "admin.device.update": {
     deviceId: string;
     displayName?: string;
@@ -213,6 +233,8 @@ export interface WelcomePayload {
   livekitToken: string;
   roomName: string;
   messages: Message[];
+  /** true when this connection is a remote control (no audio, no LiveKit token) */
+  remote?: boolean;
 }
 
 export type AdminNoticeKind = "muted" | "unmuted" | "moved" | "renamed" | "forcedPtt";
@@ -234,6 +256,14 @@ export interface ServerPayloads {
   "admin.notice": { kind: AdminNoticeKind; text: string };
   kicked: { reason: "removed_by_admin" | string };
   "server.shutdown": { reconnectAfterMs: number };
+  /** to the device: a remote asks it to change its talk/listen state */
+  "remote.control": RemoteControlPayload;
+  /** to remotes: the device's local listening mix */
+  "remote.mix": RemoteMix;
+  /** to the device: its remote-control link token and how many remotes are connected */
+  "remote.link": { token: string; count: number };
+  /** to the device: a remote connected or left */
+  "remote.attached": { count: number };
 }
 
 export type ClientType = keyof ClientPayloads;
@@ -253,6 +283,7 @@ export const ADMIN_TYPES: ReadonlyArray<ClientType> = [
   "admin.join.rotate",
   "admin.join.setOpen",
   "admin.settings.update",
+  "admin.remote.link",
 ];
 
 /** LiveKit participant metadata set by the server on token issue (§5). */

@@ -51,7 +51,22 @@ The version lives in one place, `apps/desktop/package.json`. `tauri.conf.json` r
 (`"version": "../package.json"`), and the release script keeps `Cargo.toml` and `Cargo.lock` equal
 to it. The release workflow refuses a tag that does not match.
 
-1. Commit the work that goes into the release (on `main`).
+1. Build a signed Android APK with the same version name as the desktop release. Set
+   `versionName` in `apps/android/app/build.gradle.kts`. Check that the native voice isolation
+   libraries exist (see [Android build instructions](../apps/android/README.md)). Run at the repo root.
+
+   ```bash
+   (cd apps/android && ./gradlew testDebugUnitTest assembleRelease)
+   scripts/verify-apk.sh apps/android/app/build/outputs/apk/release/app-release.apk 0.2.0
+   scripts/fetch-apk.sh apps/android/app/build/outputs/apk/release/app-release.apk
+   gh release create v0.2.0 apps/desktop/src-tauri/resources/partyline.apk --draft --target main --title "PartyLine 0.2.0" --notes "Awaiting desktop builds."
+   ```
+
+   This stages the signed APK before pushing the tag. Keep the signing key on the build Mac.
+   The release job checks the signer, package, version and both voice isolation libraries.
+   Every installer includes the same APK, checked by SHA-256. The host serves it at
+   `/download/partyline.apk`. An absent or mismatched APK blocks publication.
+   Commit the source changes on `main`.
 2. Set the version, commit it and tag it:
 
    ```bash
@@ -88,6 +103,7 @@ What a release contains:
 | `PartyLine_<v>_x64-setup.exe` (+ `.sig`) | Windows installer, and what the Windows app updates from |
 | `PartyLine_<v>_amd64.AppImage` (+ `.sig`) | Linux, self-updating |
 | `PartyLine_<v>_amd64.deb` | Linux (Debian/Ubuntu) |
+| `partyline.apk` | signed Android installer, also bundled with all desktop installers |
 | `latest.json` | what installed apps read: version, notes, download links, signatures |
 
 ## One-time GitHub setup
@@ -140,8 +156,5 @@ Adding Apple notarization or Windows signing later only means more secrets for t
 
 ## Not in the desktop build yet
 
-- The bundled Android APK (`resources/partyline.apk`, served to phones at `/download/partyline.apk`)
-  is too large for git and is not built in CI, so release builds don't offer an Android download.
-  Build it locally with `scripts/fetch-apk.sh`.
 - macOS Intel: LiveKit publishes no macOS binary, and the sidecar comes from the Homebrew bottle
   of the runner's architecture (Apple silicon).

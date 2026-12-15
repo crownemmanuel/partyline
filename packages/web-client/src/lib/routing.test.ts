@@ -26,3 +26,13 @@ test("solo", () => {
 });
 test("speaker mute", () => assert.equal(playback(C2, C1, { ...mix, speakerMuted: true }).enabled, false));
 test("producer target", () => assert.equal(producerTarget(C1, roster), "d:P"));
+// RELIABILITY.md R1: delivery is the publisher's call; a stale roster must not silence a delivered track
+test("delivered track plays even if my roster has the speaker's old targets", () => {
+  const stale = { ...C1, live: { ...C1.live, talkTargets: ["g:camera"] } }; // C1 really targets d:B1 now
+  assert.deepEqual(playback(B1, stale, mix), { enabled: true, volume: 1 });
+});
+test("group volume still applies when the route is known", () => {
+  assert.deepEqual(playback(C2, P, { ...mix, groupVolume: { camera: 0.4 } }), { enabled: true, volume: 0.4 });
+  assert.equal(playback(C2, P, { ...mix, groupVolume: { camera: 0 } }).enabled, false);
+});
+test("unknown speaker is not played", () => assert.equal(playback(C2, undefined, mix).enabled, false));

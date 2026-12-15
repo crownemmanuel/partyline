@@ -11,7 +11,11 @@ object RoutingEngine {
     data class Result(
         /** Identities allowed to subscribe to my mic (publisher side, server-enforced). */
         val allowedSubscribers: Set<String>,
-        /** Per remote identity: whether to play and at what volume (receiver side). */
+        /**
+         * Per remote identity: whether to play and at what volume (receiver side). Not gated on
+         * the roster's route: LiveKit only delivers what the publisher allowed, and our copy of
+         * their talkTargets can be stale (docs/RELIABILITY.md R1). Unknown identities stay off.
+         */
         val playback: Map<String, Playback>,
         /**
          * Roster devices whose voice is routed to me (talk targets reach my listen groups or me),
@@ -22,6 +26,16 @@ object RoutingEngine {
         /** Identities whose audio I should be hearing right now (ignoring local speaker mute). */
         fun playing(): Set<String> = playback.filterValues { it.enabled }.keys
     }
+
+    /** A reconnect must not redirect an open mic if a group, person or permission disappeared. */
+    fun canRestoreTargets(me: Device, targets: List<String>, roster: Map<String, Device>, groups: List<Group>): Boolean =
+        targets.all { target ->
+            val group = Targets.groupId(target)
+            if (group != null) groups.any { it.id == group } && (me.isAdmin || group in me.canTalkGroupIds)
+            else Targets.deviceId(target)?.let { roster[it] }?.let {
+                me.isAdmin || it.isAdmin || it.groupId in me.canTalkGroupIds
+            } == true
+        }
 
     fun compute(
         myId: String,
@@ -48,8 +62,9 @@ object RoutingEngine {
                 Targets.device(myId) in d.live.talkTargets
             )
         val playback = remoteIdentities.associateWith { identity ->
+            val d = roster[identity]
             Playback(
-                enabled = hears(roster[identity]) && !me.live.speakerMuted && localMute[identity] != true,
+                enabled = d != null && d.id != myId && !d.adminMuted && !me.live.speakerMuted && localMute[identity] != true,
                 volume = localVolume[identity] ?: 1.0,
             )
         }

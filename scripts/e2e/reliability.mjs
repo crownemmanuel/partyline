@@ -1,6 +1,6 @@
 // Reliability probe (docs/RELIABILITY.md): time-to-first-audio, stale roster, page freeze,
 // LiveKit restart and dead <audio> elements, with Chrome fake mics.
-// Scenarios: ptt,switch,stale,control,freeze,leak,remote,crew,restart. Use a dedicated test host.
+// Scenarios: ptt,switch,stale,control,freeze,leak,remote,return,crew,restart. Use a dedicated test host.
 // Run --only=crew for 15-way simultaneous audio. Restart is opt-in via --lkpid.
 //   node reliability.mjs --url=https://<lan>:9443 --code=123456 --admin-url=http://127.0.0.1:9442 [--only=a,b] [--lkpid=<data dir>/livekit.pid]  (restart kills livekit-server)
 import { chromium } from "playwright";
@@ -85,7 +85,7 @@ async function measure(label, listener, speaker, act) {
   const fmt = (t) => (t === null ? "never" : `${t - t0} ms`);
   console.log(`${label}: packets ${fmt(r.pkt)}, audible ${fmt(r.audible)}`);
   if (r.audible === null) failures++;
-  return r;
+  return { ...r, elapsed: r.audible === null ? Infinity : r.audible - t0 };
 }
 
 try {
@@ -211,7 +211,7 @@ if (want("control")) {
   await mic(P, false);
 }
 
-if (want("remote")) {
+if (want("remote") || want("return")) {
   console.log("\n== Remote talk, revoke while live, confirm mic release");
   await send(P, "admin.remote.link", {});
   const token = (await st(P)).remoteLink;
@@ -220,6 +220,32 @@ if (want("remote")) {
   await page.goto(args.url + "/#remote=" + token);
   await page.waitForFunction(() => window.partyline?.get().phase === "live");
   assert.equal((await st({ page })).rtc, "disconnected");
+  if (want("return")) {
+    // Switching away while live and then addressing that listener again sometimes
+    // left the subscriber waiting for LiveKit's periodic reconciliation.
+    for (let i = 0; i < 10; i++) {
+      await talk(P, [`g:${camera}`], true);
+      await sleep(500);
+      const drop = i % 2 === 1;
+      if (drop) {
+        await sockets.Producer.close();
+        await P.page.waitForFunction(() => window.partyline.get().ws !== "open");
+      }
+      await talk(P, [`d:${B1.id}`], true);
+      if (drop) await P.page.waitForFunction(() => window.partyline.get().ws === "open");
+      else await sleep(530);
+      await sleep(500);
+      await mic(P, false);
+      await sleep(400);
+      const result = await measure(`  return #${i + 1} (${drop ? "after reconnect" : "stable"})`, C1, P, () => talk({ page }, [`d:${C1.id}`], true));
+      assert.ok(result.elapsed < 1000, "return to a recently removed listener stalled for at least a second");
+      await sleep(600);
+      await mic({ page }, false);
+      await sleep(1000);
+    }
+    await talk(P, [`d:${B1.id}`], false);
+    await sleep(1000);
+  }
   await measure("  remote opens host mic to C1", C1, P, () => talk({ page }, [`d:${C1.id}`], true));
   await send(P, "admin.remote.link", { rotate: true });
   await P.page.waitForFunction(() => !window.partyline.get().devices[window.partyline.get().meId].live.micLive);

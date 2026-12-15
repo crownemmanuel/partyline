@@ -1,5 +1,19 @@
 # PartyLine audio reliability
 
+## Rapid listener changes in 0.2.2
+
+When a producer switched away from a group while speaking, then immediately called a
+member of that group, the receiver sometimes waited for LiveKit's next subscription
+check. In ten local trials, the longest wait was 2.4 seconds. The host now asks
+LiveKit to retry the subscription once after 140 ms for newly addressed listeners.
+It combines rapid changes, rechecks the current audience and skips disconnected or
+revoked devices. Publisher permissions still control who receives packets. A normal
+mic press on an unchanged route creates no extra requests.
+
+The host handles this for all clients, including iOS 0.2.1. The `return` probe alternates
+between a steady connection and dropping the producer's control socket between
+target changes. It fails if the first packet on a playing element takes a second or longer.
+
 ## What changed in 0.2.1
 
 - **R1. Missing cues with a stale roster.** LiveKit enforces the publisher's listener list.
@@ -61,7 +75,7 @@ In another terminal, use the code printed by that test host.
 ```sh
 node scripts/e2e/acceptance.mjs --url=https://127.0.0.1:9443 --admin-url=http://127.0.0.1:9442 --code=123456
 node scripts/e2e/reliability.mjs --url=https://127.0.0.1:9443 --admin-url=http://127.0.0.1:9442 --only=crew --windows=30
-node scripts/e2e/reliability.mjs --url=https://127.0.0.1:9443 --admin-url=http://127.0.0.1:9442 --only=ptt,switch,control,stale,freeze,leak,remote
+node scripts/e2e/reliability.mjs --url=https://127.0.0.1:9443 --admin-url=http://127.0.0.1:9442 --only=ptt,switch,control,stale,freeze,leak,remote,return
 ```
 
 The optional `--only=restart --lkpid=<test-data-directory>/livekit.pid` case

@@ -2,7 +2,7 @@
 // the host, and the desktop app loads it from its loopback host/proxy.
 import type { ErrorCode, InfoResponse, JoinRequest, JoinResponse, Message, SessionResponse } from "@partyline/protocol";
 
-export const APP_VERSION = "0.2.1";
+export const APP_VERSION = "0.2.2";
 
 export class ApiError extends Error {
   constructor(public status: number, public code: ErrorCode | "network", message: string, public retryAfter?: number) {

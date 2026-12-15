@@ -7,7 +7,7 @@ use crate::model::*;
 use crate::rate_limit::RateLimiter;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -37,6 +37,7 @@ pub enum Effect {
     Remove(String),
     UpdateMeta(DeviceRow),
     DelayedUpsert(String, Duration),
+    RefreshAudio(String),
     Readvertise,
 }
 
@@ -63,6 +64,7 @@ pub struct World {
     pub rate: RateLimiter,
     pub fingerprint: String,
     upserts: HashMap<String, (Instant, bool)>,
+    pending_listeners: HashMap<String, HashSet<String>>,
     pub effects: Vec<Effect>,
 }
 
@@ -130,6 +132,18 @@ impl Core {
                         core.with(|w| w.flush_upsert(&id));
                     });
                 }
+                Effect::RefreshAudio(id) => {
+                    tokio::spawn(async move {
+                        // Let the previous track close and the new allowlist arrive. Otherwise
+                        // LiveKit can wait for its three-second subscription reconciliation.
+                        tokio::time::sleep(Duration::from_millis(140)).await;
+                        let listeners = core.lock().take_listener_refresh(&id);
+                        if !listeners.is_empty() {
+                            // A stale request is less useful than letting normal auto-subscribe recover.
+                            let _ = tokio::time::timeout(Duration::from_millis(500), core.lk.refresh_audio(&id, listeners)).await;
+                        }
+                    });
+                }
                 Effect::Readvertise => {
                     if let Some(cb) = READVERTISE.lock().unwrap().as_ref() {
                         cb();
@@ -163,6 +177,7 @@ impl World {
             rate: RateLimiter::default(),
             fingerprint,
             upserts: HashMap::new(),
+            pending_listeners: HashMap::new(),
             effects: vec![],
         })
     }
@@ -340,6 +355,54 @@ impl World {
         Ok(out)
     }
 
+    fn audio_listeners(&self, speaker: &str, targets: &[String]) -> HashSet<String> {
+        self.live.iter().filter_map(|(id, live)| {
+            if id == speaker || !live.online || !live.rtc_connected || targets.is_empty() {
+                return None;
+            }
+            let d = self.devices.get(id).filter(|d| !d.revoked)?;
+            let hears = (d.is_admin && self.settings.admins_hear_everything) || targets.iter().any(|t| {
+                t.strip_prefix("d:") == Some(id.as_str())
+                    || t.strip_prefix("g:").is_some_and(|g| d.listen_group_ids.iter().any(|x| x == g))
+            });
+            hears.then(|| id.clone())
+        }).collect()
+    }
+
+    /// One delayed refresh per speaker, only for newly addressed, connected listeners.
+    /// Ordinary mic presses, status echoes and unchanged routes generate no work.
+    pub fn change_targets(&mut self, speaker: &str, targets: Vec<String>) {
+        let live = self.live_mut(speaker);
+        if live.talk_targets == targets {
+            return;
+        }
+        let old = std::mem::replace(&mut live.talk_targets, targets);
+        if !live.rtc_connected {
+            return;
+        }
+        let before = self.audio_listeners(speaker, &old);
+        let after = self.audio_listeners(speaker, &self.live[speaker].talk_targets);
+        if after.is_subset(&before) {
+            return;
+        }
+        let pending = self.pending_listeners.entry(speaker.to_owned()).or_default();
+        if pending.is_empty() {
+            self.effects.push(Effect::RefreshAudio(speaker.to_owned()));
+        }
+        pending.extend(after.difference(&before).cloned());
+    }
+
+    fn take_listener_refresh(&mut self, speaker: &str) -> Vec<String> {
+        let pending = self.pending_listeners.remove(speaker).unwrap_or_default();
+        let Some(live) = self.live.get(speaker).filter(|l| l.online && l.rtc_connected) else { return vec![] };
+        if !self.devices.get(speaker).is_some_and(|d| !d.revoked && !d.admin_muted) {
+            return vec![];
+        }
+        // Re-check after the delay in case of another switch, removal, or disconnect.
+        let current = self.audio_listeners(speaker, &live.talk_targets);
+        pending.intersection(&current).cloned().collect()
+    }
+
     pub fn visible_to(m: &Message, d: &DeviceRow) -> bool {
         if d.is_admin || m.from == d.id || m.to == "all" || m.to == format!("d:{}", d.id) {
             return true;
@@ -491,5 +554,55 @@ impl World {
             "server": self.server_info(d.is_admin), "settings": self.settings,
             "livekitToken": livekit_token, "roomName": ROOM, "messages": msgs,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn room() -> World {
+        let db = Db::open(std::path::Path::new(":memory:")).unwrap();
+        let server = ServerRow { id: "room".into(), name: "room".into(), join_code: "123456".into(), join_open: true };
+        let mut w = World::new(db, server, Settings::default(), String::new()).unwrap();
+        for (id, group) in [("p", "producer"), ("c1", "camera"), ("c2", "camera"), ("b", "backstage")] {
+            w.devices.insert(id.into(), DeviceRow {
+                id: id.into(), display_name: id.into(), group_id: group.into(), listen_group_ids: vec![group.into()],
+                can_talk_group_ids: vec![], is_admin: id == "p", admin_muted: false, revoked: false,
+                forced_talk_mode: None, token_hash: None, platform: "web".into(), app_version: String::new(),
+                created_at: String::new(), last_seen_at: String::new(),
+            });
+            let live = w.live_mut(id);
+            live.online = true;
+            live.rtc_connected = true;
+        }
+        w
+    }
+
+    #[test]
+    fn route_changes_coalesce_and_only_refresh_new_current_listeners() {
+        let mut w = room();
+        w.change_targets("p", vec!["g:camera".into()]);
+        w.change_targets("p", vec!["d:b".into()]);
+        w.change_targets("p", vec!["d:c1".into()]);
+        assert_eq!(w.effects.len(), 1);
+        assert_eq!(w.take_listener_refresh("p"), ["c1"]);
+        w.effects.clear();
+        w.change_targets("p", vec!["d:c1".into()]);
+        assert!(w.effects.is_empty());
+        w.change_targets("p", vec!["g:camera".into()]);
+        assert_eq!(w.take_listener_refresh("p"), ["c2"]);
+    }
+
+    #[test]
+    fn retry_skips_disconnected_revoked_or_muted_routes() {
+        let mut w = room();
+        w.change_targets("p", vec!["g:camera".into()]);
+        w.live_mut("c1").rtc_connected = false;
+        w.devices.get_mut("c2").unwrap().revoked = true;
+        assert!(w.take_listener_refresh("p").is_empty());
+        w.change_targets("p", vec!["d:b".into()]);
+        w.devices.get_mut("p").unwrap().admin_muted = true;
+        assert!(w.take_listener_refresh("p").is_empty());
     }
 }

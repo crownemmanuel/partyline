@@ -1,10 +1,11 @@
 //! LiveKit access tokens (grants per PROTOCOL §5) and the RoomService Twirp API
 //! (MutePublishedTrack, RemoveParticipant, UpdateParticipant). Plain HS256 JWTs and JSON Twirp
-//! over loopback HTTP: no extra SDK needed for these four calls.
+//! over loopback HTTP, including a subscription retry for rapid audience changes.
 use crate::model::{DeviceRow, ROOM};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use base64::Engine;
 use bytes::Bytes;
+use futures_util::{stream, StreamExt};
 use hmac::{Hmac, Mac};
 use http_body_util::{BodyExt, Full};
 use hyper_util::client::legacy::{connect::HttpConnector, Client};
@@ -66,7 +67,7 @@ impl LiveKitAdmin {
             }
         };
         let status = res.status();
-        let bytes = res.into_body().collect().await.ok()?.to_bytes();
+        let bytes = tokio::time::timeout(std::time::Duration::from_secs(3), res.into_body().collect()).await.ok()?.ok()?.to_bytes();
         let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         if !status.is_success() {
             tracing::warn!("livekit {method} -> {status}: {}", v.get("msg").and_then(|m| m.as_str()).unwrap_or(""));
@@ -75,16 +76,34 @@ impl LiveKitAdmin {
         Some(v)
     }
 
+    async fn audio_tracks(&self, identity: &str) -> Vec<String> {
+        let Some(p) = self.twirp("GetParticipant", json!({ "room": ROOM, "identity": identity })).await else { return vec![] };
+        p["tracks"].as_array().into_iter().flatten()
+            .filter(|t| t["source"] == "MICROPHONE" || t["type"] == "AUDIO" || t["type"] == 0)
+            .filter_map(|t| t["sid"].as_str().map(str::to_owned)).collect()
+    }
+
+    /// Re-request the existing auto-subscription. This never changes the publisher's
+    /// allowlist. LiveKit still checks it on every subscribe, as for a client request.
+    pub async fn refresh_audio(&self, speaker: &str, listeners: Vec<String>) {
+        let tracks = self.audio_tracks(speaker).await;
+        if tracks.is_empty() {
+            return;
+        }
+        stream::iter(listeners).for_each_concurrent(6, |identity| {
+            let body = json!({ "room": ROOM, "identity": identity, "track_sids": tracks, "subscribe": true });
+            async move {
+                self.twirp("UpdateSubscriptions", body).await;
+            }
+        }).await;
+    }
+
     /// Server-side mute of every audio track the participant publishes (admin mute is enforced
     /// here, not only in the roster). LiveKit only supports remote *mute*; unmute is the
     /// client's own next press.
     pub async fn mute(&self, identity: &str) {
-        let Some(p) = self.twirp("GetParticipant", json!({ "room": ROOM, "identity": identity })).await else { return };
-        for t in p.get("tracks").and_then(|t| t.as_array()).cloned().unwrap_or_default() {
-            let audio = t.get("type").map_or(false, |x| x == "AUDIO" || x == 0) || t.get("source").map_or(false, |x| x == "MICROPHONE");
-            if let (true, Some(sid)) = (audio, t.get("sid").and_then(|s| s.as_str())) {
-                self.twirp("MutePublishedTrack", json!({ "room": ROOM, "identity": identity, "track_sid": sid, "muted": true })).await;
-            }
+        for sid in self.audio_tracks(identity).await {
+            self.twirp("MutePublishedTrack", json!({ "room": ROOM, "identity": identity, "track_sid": sid, "muted": true })).await;
         }
     }
     pub async fn remove(&self, identity: &str) {

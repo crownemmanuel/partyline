@@ -278,11 +278,11 @@ fn handle(w: &mut World, core: &Arc<Core>, me_id: &str, kind: &str, p: &Value, i
             }
             let forced = me.forced_talk_mode.clone();
             let admin_muted = me.admin_muted;
-            let l = w.live_mut(me_id);
             if let Some(t) = targets {
-                l.talk_targets = t;
+                w.change_targets(me_id, t);
                 immediate = true;
             }
+            let l = w.live_mut(me_id);
             if let Some(v) = p.get("micLive").and_then(|v| v.as_bool()) {
                 let v = v && !admin_muted;
                 immediate |= v != l.mic_live;

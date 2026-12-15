@@ -1,6 +1,6 @@
 [package]
 name = "partyline"
-version = "0.1.0"
+version = "0.2.1"
 description = "PartyLine intercom host"
 repository = "https://github.com/crownemmanuel/partyline"
 edition = "2021"

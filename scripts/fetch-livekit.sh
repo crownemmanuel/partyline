@@ -2,9 +2,8 @@
 # Fetch the pinned livekit-server binary as a Tauri sidecar:
 #   apps/desktop/src-tauri/binaries/livekit-server-<target-triple>[.exe]
 # Version: apps/desktop/livekit.version. Linux/Windows come from the GitHub release and are
-# checked against its checksums.txt. LiveKit publishes no macOS release asset, so on macOS
-# we take the Homebrew bottle of the same version (brew verifies the bottle's sha256) and
-# record its sha256 next to the binary.
+# checked against its checksums.txt. On Apple silicon use a specific Homebrew bottle
+# by digest so that a new formula version can't silently change or break a release.
 #
 # Usage: scripts/fetch-livekit.sh [target-triple ...]   (default: this machine's triple)
 set -euo pipefail
@@ -33,19 +32,39 @@ for T in "${TRIPLES[@]}"; do
   DEST="$OUT/livekit-server-$T$EXT"
   if [ -z "$ASSET" ]; then
     if [ "$T" != "$(host_triple)" ]; then echo "macOS $T: run this on a Mac of that arch (brew bottle)" >&2; exit 1; fi
-    command -v brew >/dev/null || { echo "Homebrew required on macOS" >&2; exit 1; }
-    if ! brew list --versions livekit | grep -q " $V"; then brew install livekit || brew upgrade livekit; fi
-    BIN="$(brew --prefix livekit)/bin/livekit-server"
-    "$BIN" --version | grep -q "$V" || { echo "brew livekit is not $V: $("$BIN" --version)" >&2; exit 1; }
+    if [ "$T" = aarch64-apple-darwin ]; then
+      # Homebrew/homebrew-core@2344e23ef55b48f8b267f52c06a68d4e0d1655b3
+      # Formula/l/livekit.rb, arm64_sequoia (the oldest supported bottle).
+      case "$V" in
+        1.13.11) WANT=1268330c7264fcc1626f673f5abb8cb1a1691344ac171f1941014c45fe4da214 ;;
+        *) echo "Pin the Homebrew bottle SHA-256 for LiveKit $V in $0" >&2; exit 1 ;;
+      esac
+      # GHCR's anonymous pull header for public Homebrew bottles.
+      curl -fsSL --retry 3 -H 'Authorization: Bearer QQ==' -o "$TMP/bottle.tar.gz" \
+        "https://ghcr.io/v2/homebrew/core/livekit/blobs/sha256:$WANT"
+      [ "$(sha "$TMP/bottle.tar.gz")" = "$WANT" ] || { echo "LiveKit bottle sha256 mismatch" >&2; exit 1; }
+      tar -xzf "$TMP/bottle.tar.gz" -C "$TMP" "livekit/$V/bin/livekit-server"
+      BIN="$TMP/livekit/$V/bin/livekit-server"
+    else
+      BIN="$(brew --prefix livekit)/bin/livekit-server"
+    fi
+    [ "$("$BIN" --version)" = "livekit-server version $V" ] || { echo "Expected LiveKit $V" >&2; exit 1; }
     cp -f "$BIN" "$DEST"
   else
-    curl -fsSL -o "$TMP/$ASSET" "$BASE/$ASSET"
-    curl -fsSL -o "$TMP/checksums.txt" "$BASE/checksums.txt"
+    curl -fsSL --retry 3 -o "$TMP/$ASSET" "$BASE/$ASSET"
+    curl -fsSL --retry 3 -o "$TMP/checksums.txt" "$BASE/checksums.txt"
     WANT="$(grep " $ASSET\$" "$TMP/checksums.txt" | cut -d' ' -f1)"
     GOT="$(sha "$TMP/$ASSET")"
     [ -n "$WANT" ] && [ "$WANT" = "$GOT" ] || { echo "sha256 mismatch for $ASSET: want $WANT got $GOT" >&2; exit 1; }
     mkdir -p "$TMP/x-$T"
-    if [[ "$ASSET" == *.zip ]]; then unzip -q -o "$TMP/$ASSET" -d "$TMP/x-$T"; else tar -xzf "$TMP/$ASSET" -C "$TMP/x-$T"; fi
+    if [[ "$ASSET" != *.zip ]]; then
+      tar -xzf "$TMP/$ASSET" -C "$TMP/x-$T"
+    elif command -v unzip >/dev/null; then
+      unzip -q -o "$TMP/$ASSET" -d "$TMP/x-$T"
+    else
+      # GitHub's Windows runners have Python but no longer include unzip.
+      python -m zipfile -e "$TMP/$ASSET" "$TMP/x-$T"
+    fi
     cp -f "$TMP/x-$T/livekit-server$EXT" "$DEST"
   fi
   chmod +x "$DEST"

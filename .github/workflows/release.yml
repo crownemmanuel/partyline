@@ -190,7 +190,14 @@ jobs:
           node -e 'const hash = require("node:crypto").createHash("sha256").update(require("node:fs").readFileSync(process.argv[1])).digest("hex"); if (hash !== process.env.APK_SHA) throw Error("Android APK checksum mismatch")' "$apk"
 
       - name: LiveKit sidecar
-        run: scripts/fetch-livekit.sh
+        run: |
+          # On a manual rebuild use the download helper from the workflow revision.
+          # The application and its pinned LiveKit version still come from the tag.
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            git fetch --no-tags --depth=1 origin "$GITHUB_SHA"
+            git restore --source="$GITHUB_SHA" --worktree -- scripts/fetch-livekit.sh
+          fi
+          scripts/fetch-livekit.sh
 
       - run: npm ci --prefix packages/web-client
       - run: npm ci --prefix apps/desktop

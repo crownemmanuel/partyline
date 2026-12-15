@@ -92,7 +92,10 @@ so it is the way to try an installer by hand first.
 
 If a build fails, the release stays a draft and no app sees it. Re-run the failed job, or cut a new
 patch version. **Actions → Release → Run workflow** rebuilds an existing tag whose release is still
-a draft. A published release is never rebuilt.
+a draft. A manual rebuild uses the workflow revision's LiveKit download script with the
+tagged application and its pinned server version. When changing `apps/desktop/livekit.version`,
+add the corresponding Apple silicon bottle digest from Homebrew to `scripts/fetch-livekit.sh`.
+A published release is never rebuilt.
 
 What a release contains:
 
